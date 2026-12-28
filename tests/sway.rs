@@ -4,8 +4,9 @@
 //!
 //!     cargo test --test sway -- --ignored
 
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,11 @@ fn eventually(what: &str, mut test: impl FnMut() -> bool) {
 
 impl Session {
     fn start(config: &str) -> Self {
+        Self::start_as(config, Path::new(env!("CARGO_BIN_EXE_glyphbg")))
+    }
+
+    /// Start the wallpaper from the given copy of the binary.
+    fn start_as(config: &str, binary: &Path) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         fs::create_dir_all(p.join("power/AC")).unwrap();
@@ -91,7 +97,7 @@ impl Session {
             s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
         });
         let daemon = s
-            .command(env!("CARGO_BIN_EXE_glyphbg"))
+            .command(binary)
             .arg("-c")
             .arg(s.path("glyphbg.toml"))
             .spawn()
@@ -107,7 +113,7 @@ impl Session {
         self.dir.path().join(name)
     }
 
-    fn command(&self, program: &str) -> Command {
+    fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(program);
         c.env("XDG_RUNTIME_DIR", self.dir.path())
             .env("SWAYSOCK", self.path("sway.sock"))
@@ -166,9 +172,13 @@ impl Session {
     }
 
     fn is_moving(&self) -> bool {
-        let before = self.screen();
+        self.moves("0,0 1280x720")
+    }
+
+    fn moves(&self, area: &str) -> bool {
+        let before = self.shot(area);
         std::thread::sleep(Duration::from_millis(700));
-        before != self.screen()
+        before != self.shot(area)
     }
 
     fn plug(&self, online: bool) {
@@ -326,6 +336,116 @@ fn rests_under_fullscreen() {
     s.wait_status("HEADLESS-2: eye (moving)");
     s.sway("fullscreen disable");
     s.wait_status("HEADLESS-1: eye (moving)");
+}
+
+/// The second monitor, as a grim area.
+const OTHER: &str = "1280,0 800x600";
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_moves_on_every_monitor() {
+    let s = Session::start("scene = 'castle'\nspan = true"); // never rests by itself
+    s.wait_status("span: castle (moving)");
+    // Well past the first frames, which once were the only ones.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(s.is_moving(), "the first monitor stopped");
+    assert!(s.moves(OTHER), "the second monitor stopped");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_moves_on_beside_a_covered_monitor() {
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    eventually("both monitors move", || s.is_moving() && s.moves(OTHER));
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a fullscreen window covers the first monitor", || {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+            && !s.is_moving()
+    });
+    eventually("the second monitor moves on", || s.moves(OTHER));
+    s.wait_status("span: castle (moving)");
+    s.sway("kill");
+    eventually("the first monitor moves again", || s.is_moving());
+    assert!(s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_rests_with_every_monitor_covered() {
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    let fullscreen = |s: &Session| {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+    };
+    // A fullscreen window on each monitor, as on a laptop with one screen.
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a window covers the first monitor", || {
+        fullscreen(&s) && !s.is_moving()
+    });
+    s.wait_status("span: castle (moving)");
+    s.sway("focus output HEADLESS-2");
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a window covers the second monitor", || {
+        fullscreen(&s) && s.glyphbg(&["status"]).contains("span: castle (still)")
+    });
+    // Closed, not just taken out of fullscreen: tiled, it would still hide
+    // the monitor, and a hidden surface is rightly not drawn.
+    s.sway("kill");
+    s.wait_status("span: castle (moving)");
+    eventually("the second monitor moves again", || s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_takes_a_fractional_scale() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    // 1024 + 801 logical pixels at 1.25: a canvas that is not a whole number wide.
+    s.sway("output HEADLESS-2 resolution 801x600 position 1024 0");
+    s.sway("output HEADLESS-1 scale 1.25");
+    eventually("the scene settles on the new layout", || {
+        s.glyphbg(&["status"]).contains("span: castle (moving)") && s.moves("1024,0 801x600")
+    });
+    // A renderer that the compositor keeps ending is given up on.
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+    assert!(s.moves("1024,0 801x600"));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_takes_a_render_scale_that_leaves_a_fraction() {
+    // 2080 logical pixels at 0.37 are 769.6: the canvas is not a whole number wide.
+    let s = Session::start("scene = 'castle'\nspan = true\nrender_scale = 0.37");
+    // A renderer that the compositor keeps ending is given up on.
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+    assert!(s.is_moving() && s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn outlives_its_own_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = home.path().join("glyphbg");
+    fs::copy(env!("CARGO_BIN_EXE_glyphbg"), &binary).unwrap();
+    let s = Session::start_as("scene = 'eye'", &binary);
+    // What `cargo install` and a package manager do, with the wallpaper running.
+    fs::remove_file(&binary).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_glyphbg"), &binary).unwrap();
+    // A new scene needs a new renderer.
+    s.glyphbg(&["set", "castle"]);
+    s.wait_status("HEADLESS-1: castle (moving)");
+    eventually("the new scene draws", || s.is_moving());
 }
 
 #[test]

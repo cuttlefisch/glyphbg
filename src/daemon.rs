@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -341,11 +342,19 @@ impl Daemon {
         Ok(())
     }
 
+    /// In span mode fullscreen only counts when it hides every output: a window
+    /// that is fullscreen on one of several leaves the scene moving on the rest.
+    fn span_covered(&self) -> bool {
+        self.span.as_ref().is_some_and(|span| {
+            self.layout
+                .covers_all(span.outputs.iter().map(|o| o.name.as_str()))
+        })
+    }
+
     /// Bring every monitor to the state it should be in.
     fn apply(&mut self) {
         if self.span.is_some() {
-            // In span mode fullscreen only counts when it covers every output.
-            let covered = self.layout.all_covered;
+            let covered = self.span_covered();
             let show = wanted(&self.config, self.on_battery, self.paused, covered);
             let moving = show == Show::Moving;
             let scale = self.span_scale();
@@ -443,12 +452,8 @@ impl Daemon {
         if let Some(span) = self.span.as_mut() {
             span.renderer = None;
         }
-        let show = wanted(
-            &self.config,
-            self.on_battery,
-            self.paused,
-            self.layout.all_covered,
-        );
+        let covered = self.span_covered();
+        let show = wanted(&self.config, self.on_battery, self.paused, covered);
         if show != Show::Nothing {
             self.start_span(show == Show::Moving);
         }
@@ -713,7 +718,7 @@ fn spawn(
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
-    let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
+    let mut command = this_program();
     command
         .arg("render")
         .args(["--output", output, "--scene", scene])
@@ -725,7 +730,21 @@ fn spawn(
     if config.follow_pointer {
         command.arg("--pointer");
     }
+    command.args(["--idle-fps", &config.idle_fps.to_string()]);
     spawn_renderer(command, moving, id, tx)
+}
+
+/// This same program, to run again as a renderer.
+///
+/// Through /proc, not by its path: once an upgrade has replaced the file, the
+/// path names another build, or nothing at all (`current_exe()` then ends in
+/// " (deleted)"), and no renderer could be started until the wallpaper itself
+/// was. The link still leads to the program that is running.
+fn this_program() -> Command {
+    let mut command = Command::new("/proc/self/exe");
+    // Under its usual name in `ps`.
+    command.arg0(std::env::args_os().next().unwrap_or_else(|| "glyphbg".into()));
+    command
 }
 
 fn spawn_span(
@@ -737,7 +756,7 @@ fn spawn_span(
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
-    let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
+    let mut command = this_program();
     command
         .arg("span")
         .args(["--scene", scene])
@@ -749,6 +768,7 @@ fn spawn_span(
     if config.follow_pointer {
         command.arg("--pointer");
     }
+    command.args(["--idle-fps", &config.idle_fps.to_string()]);
     spawn_renderer(command, moving, id, tx)
 }
 
@@ -807,7 +827,7 @@ mod tests {
 
     #[test]
     fn span_freezes_only_when_every_output_is_covered() {
-        // Span mode feeds `all_covered` as the `covered` flag: a window
+        // Span mode feeds `Layout::covers_all` as the `covered` flag: a window
         // fullscreen on one output among several must not freeze the scene.
         let c = Config::default();
         assert_eq!(wanted(&c, false, false, false), Show::Moving);

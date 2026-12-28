@@ -102,7 +102,12 @@ what they are watching. These 17 never rest while plugged in: `castle` `shrine`
 `python` `scorpion` `crocodile` `eagle` `manta` `tiger`. Expect them to take
 roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that.
 
-A frozen or resting scene uses none.
+Once the focus and the mouse have been still for five seconds, every scene drops
+to 12 frames a second, which costs those 17 about half as much. Set `idle_fps`
+to change the rate, or to 0 to always draw at full speed.
+
+A frozen or resting scene uses none, and neither does one that is covered:
+under a fullscreen window, or on a monitor that is switched off.
 
 ## Limits
 

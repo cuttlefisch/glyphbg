@@ -20,6 +20,11 @@ follow_pointer = true
 # "auto" coarsens the picture if this machine can't keep up; or "full", "light".
 detail = "auto"
 
+# Frames a second once the focus and the mouse have been still for five
+# seconds. The scenes that never rest then cost about half as much. 10 to 60,
+# or 0 to always draw at full speed.
+idle_fps = 12
+
 # "auto" suits your Sway version. Try "background" or "bottom" if the wallpaper
 # covers a bar, or hides behind another wallpaper.
 layer = "auto"

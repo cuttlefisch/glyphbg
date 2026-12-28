@@ -17,15 +17,21 @@ fractional-scale panels and correct on rotated outputs.
   canvas is `W = Wl*smax × H = Hl*smax` device pixels. One `wl_shm` canvas; a
   `scene::Slot` over it; the engine renders the whole world into it (its
   `S = h/1036` gives finer detail at higher resolution — crisper for free).
-- **Per output: one shared buffer + a viewport.** Every output surface attaches
-  the **same** `wl_buffer` (the whole canvas). Each sets `wp_viewport`:
-  - `set_source(ox*smax, oy*smax, ow*smax, oh*smax)` — the output's device
-    sub-rect in the shared canvas (`ox,oy,ow,oh` are its logical rect).
+- **Per output: its own buffer over the shared pixels + a viewport.** Each
+  output gets a `wl_buffer` that is a window onto its device sub-rect of the
+  canvas: same memory, with the buffer's offset at the sub-rect's corner and the
+  canvas's stride. Nothing is copied. A single buffer attached to every surface
+  would not do: the protocol leaves `wl_buffer.release` undefined for a buffer
+  on several surfaces, and Sway's software renderer sends one release where its
+  GPU renderers send one per surface. Each surface sets `wp_viewport`:
+  - `set_source` — the output's exact (possibly fractional) device rectangle,
+    measured from the corner of its buffer.
   - `set_destination(ow, oh)` — the output's logical size.
 
   The compositor scales source→dest and applies the output's own `scale` and
-  `transform` to the panel. Zero-copy, crisp, rotation-correct, no bespoke
-  scaling or rotation code.
+  `transform` to the panel. Crisp, rotation-correct, no bespoke scaling or
+  rotation code. The canvas size is rounded **up**, so an output at the far edge
+  of a fractional-scale layout still lies inside it.
 - **Aim** is `[0,1]` over the union: `x = (px-minx)/Wl`, `y = (py-miny)/Hl`,
   from the focused window (daemon) or the mouse over bare wallpaper (read on the
   scene surfaces, which carry the pointer; no separate overlay).
@@ -34,15 +40,25 @@ fractional-scale panels and correct on rotated outputs.
   damage. The first frame into each canvas is a full redraw.
 
 Two device canvases are double-buffered (mirroring the per-monitor renderer):
-each frame all surfaces attach the current canvas, and a canvas is reused once
-every surface has released it.
+each frame every output on show attaches its buffer of the current canvas, and a
+canvas is reused once those outputs have released theirs.
+
+- **Pacing.** A frame is drawn once every output on show has sent the frame
+  callback for the last one. Sway sends none to a surface it is not presenting
+  (under a fullscreen window, or on a monitor that is switched off), so an
+  output that has not answered for a quarter of a second is put to sleep: it is
+  sent nothing and no longer waited for. Its callback, when it comes, wakes it,
+  and the next frame repaints all of it.
 
 ## Lifecycle
 
 Reuses the daemon's existing machinery. The span renderer has the same
 Moving / Still / Nothing states as a per-monitor one, and `wanted()` is fed
-`layout.all_covered` as `covered` — so fullscreen freezes the scene only when a
-window covers *every* output.
+`Layout::covers_all` of the span's outputs as `covered` — so fullscreen freezes
+the scene only when *every* output is hidden, by one window across them all or
+by a fullscreen window on each (a laptop's one screen, usually). A window that
+is fullscreen on one output of several leaves the others moving (see Pacing
+above).
 
 - **Power / pause / fullscreen.** `on_battery` (freeze/hide/run) and `pause`
   drive run/freeze or stop the renderer, exactly as for per-monitor renderers.
@@ -70,6 +86,9 @@ window covers *every* output.
 - **L1 — unit tests (`cargo test`).** Pure geometry: union bbox, `smax`, viewport
   source-rect, device-rect, damage intersect, aim normalize, layout parsing, and
   the span `wanted()` wiring.
+- **End to end (`cargo test --test sway -- --ignored`).** On headless Sway with
+  two monitors: the scene keeps moving on both, moves on beside a covered
+  monitor and picks that monitor up again, and takes a fractional scale.
 - **L2 — offscreen union render (`glyphbg span-snapshot`).** A hidden debug
   command: simulate a layout (`--layout name:x,y,w,h[,scale[,transform]]` entries,
   `;`-joined) or read live Sway, render N ticks at an aim, and write the full

@@ -142,6 +142,13 @@ impl Layout {
     pub fn covers(&self, output: &str) -> bool {
         self.all_covered || self.covered.iter().any(|o| o == output)
     }
+
+    /// Whether fullscreen windows hide every one of these outputs, whether one
+    /// window does it or each output has its own.
+    pub fn covers_all<'a>(&self, outputs: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut outputs = outputs.into_iter().peekable();
+        self.all_covered || (outputs.peek().is_some() && outputs.all(|o| self.covers(o)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +308,17 @@ mod tests {
     fn global_fullscreen_covers_everything() {
         let l = layout(&TREE.replace("FULL", "2"));
         assert!(l.covers("DP-1") && l.covers("DP-2"));
+        assert!(l.covers_all(["DP-1", "DP-2"]) && l.covers_all([]));
+    }
+
+    #[test]
+    fn every_output_can_be_covered_by_its_own_window() {
+        // A laptop with one screen and a fullscreen window: nothing shows.
+        let l = layout(&TREE.replace("FULL", "1"));
+        assert!(l.covers_all(["DP-2"]));
+        assert!(!l.covers_all(["DP-1", "DP-2"]), "DP-1 still shows");
+        assert!(!l.covers_all([]), "no outputs are not covered outputs");
+        assert!(!layout(&TREE.replace("FULL", "0")).covers_all(["DP-2"]));
     }
 
     #[test]

@@ -32,6 +32,27 @@ pub struct Options {
     pub layer: Layer,
     pub frozen: bool,
     pub pointer: bool,
+    /// The time between frames once the aim has been still for a while.
+    pub idle: Option<Duration>,
+}
+
+/// How long the aim must hold still before a scene is slowed to the idle rate.
+/// A scene keeps reacting to a move for about 115 frames, which is four seconds
+/// at its slowest pace; the idle rate must not cut into that.
+pub const IDLE_AFTER: Duration = Duration::from_secs(5);
+
+/// The idle rate as a time between frames; 0 means there is none.
+pub fn idle_gap(fps: u32) -> Option<Duration> {
+    (fps > 0).then(|| Duration::from_secs(1) / fps)
+}
+
+/// The time from one frame to the next: the scene's own pace, or the idle
+/// rate's when that is slower and nothing has moved the aim for a while.
+pub fn frame_gap(pace: Duration, still_for: Duration, idle: Option<Duration>) -> Duration {
+    match idle {
+        Some(gap) if still_for >= IDLE_AFTER => pace.max(gap),
+        _ => pace,
+    }
 }
 
 /// Picture coarseness: one drawn pixel per this many logical ones.
@@ -171,6 +192,8 @@ struct State {
     mouse: Option<wl_pointer::WlPointer>,
     /// There may be something new to draw.
     awake: bool,
+    /// When the aim last moved.
+    moved: Instant,
 }
 
 impl State {
@@ -181,8 +204,14 @@ impl State {
     fn point(&mut self, x: f64, y: f64) {
         if let Some((w, h)) = self.size {
             self.pointer = Some(((x / f64::from(w)) as f32, (y / f64::from(h)) as f32));
-            self.awake = true;
+            self.stir();
         }
+    }
+
+    /// The aim moved: draw, and at full speed.
+    fn stir(&mut self) {
+        self.awake = true;
+        self.moved = Instant::now();
     }
 }
 
@@ -234,6 +263,7 @@ pub fn run(options: Options) -> Result<()> {
         pointer: None,
         mouse: None,
         awake: true,
+        moved: Instant::now(),
     };
     // Once for the globals, once for the output names.
     queue.roundtrip(&mut state)?;
@@ -280,10 +310,14 @@ pub fn run(options: Options) -> Result<()> {
     let mut input = Vec::new();
     let mut frozen = options.frozen;
     let mut drawn = false;
-    let mut next = Instant::now();
+    // When the last frame was started.
+    let mut last: Option<Instant> = None;
 
     while !state.closed {
         queue.dispatch_pending(&mut state)?;
+        // Worked out afresh each time round, so a move ends an idle wait early.
+        let gap = frame_gap(scene.pace(), state.moved.elapsed(), options.idle);
+        let next = last.map_or_else(Instant::now, |t| t + gap);
 
         if state.resized
             && let Some((w, h)) = state.size
@@ -329,7 +363,7 @@ pub fn run(options: Options) -> Result<()> {
                     frame.busy = true;
                     state.frame_pending = true;
                 }
-                next = started + scene.pace();
+                last = Some(started);
                 if drawn && governor.weigh(cpu_time().saturating_sub(cpu), scene.pace()) {
                     state.resized = true;
                 }
@@ -346,6 +380,8 @@ pub fn run(options: Options) -> Result<()> {
             }
         }
 
+        // Again, now that a frame may just have been drawn.
+        let next = last.map_or_else(Instant::now, |t| t + gap);
         let animating = !frozen && state.awake && !state.frame_pending && !state.frames.is_empty();
         let timeout = animating.then(|| {
             // Waiting for a buffer is ended by its release event instead.
@@ -404,10 +440,18 @@ pub fn run(options: Options) -> Result<()> {
                 let line: Vec<u8> = input.drain(..=end).collect();
                 match std::str::from_utf8(&line).ok().and_then(parse_order) {
                     Some(Order::Aim(x, y)) => {
+                        // The supervisor repeats the aim after every layout
+                        // event; only a new one counts as a move.
+                        if state.aim != Some((x, y)) {
+                            state.moved = Instant::now();
+                        }
                         state.aim = Some((x, y));
                         state.awake = true;
                     }
-                    Some(Order::Run) => frozen = false,
+                    Some(Order::Run) => {
+                        frozen = false;
+                        state.moved = Instant::now();
+                    }
                     Some(Order::Freeze) => frozen = true,
                     None => bail!("bad order: {:?}", String::from_utf8_lossy(&line)),
                 }
@@ -489,7 +533,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 mouse.release();
             }
             state.pointer = None;
-            state.awake = true;
+            state.stir();
         } else if state.mouse.is_none() {
             state.mouse = Some(seat.get_pointer(qh, ()));
         }
@@ -518,7 +562,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             } => state.point(x, y),
             wl_pointer::Event::Leave { .. } => {
                 state.pointer = None;
-                state.awake = true;
+                state.stir();
             }
             _ => {}
         }
@@ -615,6 +659,25 @@ mod tests {
         for bad in ["", "aim", "aim 1", "aim nan 0", "aim 1 2 3", "run now", "dance"] {
             assert_eq!(parse_order(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn idle_rate_waits_for_the_scene_to_finish_reacting() {
+        let pace = Duration::from_millis(36);
+        let idle = idle_gap(12);
+        assert_eq!(idle, Some(Duration::from_secs(1) / 12));
+        assert_eq!(idle_gap(0), None);
+        // The slowest rate the configuration allows is the scenes' longest step.
+        assert_eq!(idle_gap(10), Some(Duration::from_millis(100)));
+        // Full speed until the aim has been still for IDLE_AFTER, then the idle rate.
+        assert_eq!(frame_gap(pace, Duration::ZERO, idle), pace);
+        assert_eq!(frame_gap(pace, IDLE_AFTER - Duration::from_millis(1), idle), pace);
+        assert_eq!(frame_gap(pace, IDLE_AFTER, idle), idle.unwrap());
+        // Never faster than the scene asks for, and never slowed without a rate.
+        assert_eq!(frame_gap(pace, IDLE_AFTER, idle_gap(60)), pace);
+        assert_eq!(frame_gap(pace, IDLE_AFTER * 9, None), pace);
+        // A scene reacts to a move for about 115 frames, at 36 ms at its slowest.
+        assert!(IDLE_AFTER > pace * 115);
     }
 
     #[test]
