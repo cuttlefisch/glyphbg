@@ -23,6 +23,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::config::{Detail, Layer};
+use crate::palette::Palette;
 use crate::scene::{Scene, Slot};
 
 pub struct Options {
@@ -34,6 +35,8 @@ pub struct Options {
     pub pointer: bool,
     /// The time between frames once the aim has been still for a while.
     pub idle: Option<Duration>,
+    /// Draw in these colours instead of the scene's own.
+    pub palette: Option<Palette>,
 }
 
 /// How long the aim must hold still before a scene is slowed to the idle rate.
@@ -245,6 +248,7 @@ pub fn run(options: Options) -> Result<()> {
     // The wallpaper never competes with real work.
     let _ = rustix::process::nice(5);
     let mut scene = Scene::open(&options.scene)?;
+    scene.set_palette(options.palette.as_ref());
     let mut governor = Governor::new(options.detail);
 
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;

@@ -731,6 +731,9 @@ fn spawn(
         command.arg("--pointer");
     }
     command.args(["--idle-fps", &config.idle_fps.to_string()]);
+    if let Some(palette) = config.palette_for(scene) {
+        command.args(["--palette", &palette.to_arg()]);
+    }
     spawn_renderer(command, moving, id, tx)
 }
 
@@ -769,6 +772,9 @@ fn spawn_span(
         command.arg("--pointer");
     }
     command.args(["--idle-fps", &config.idle_fps.to_string()]);
+    if let Some(palette) = config.palette_for(scene) {
+        command.args(["--palette", &palette.to_arg()]);
+    }
     spawn_renderer(command, moving, id, tx)
 }
 

@@ -17,6 +17,7 @@ All 63 scenes are theirs, included unmodified. See [Credits](#credits).
 - Follows the focused window, and the mouse while it is over the wallpaper
 - On battery: freeze the picture, or hide it to show your normal wallpaper
 - Holds still under fullscreen windows
+- Draws any scene in your theme's colours: gruvbox comes with it, or bring your own
 - A volume mixer to match, for outputs, apps and microphones
 - Leaves bars, windows and `swaybg` alone, and survives `swaymsg reload`
 
@@ -74,6 +75,43 @@ Scenes set this way last until glyphbg stops. To keep one, copy
 [`contrib/config.toml`](contrib/config.toml) to `~/.config/glyphbg/config.toml`
 and edit it.
 
+## Palettes
+
+A scene has its own colours. A palette draws it in a theme's instead:
+
+    palette = "gruvbox"             # every scene
+
+    [scenes.ink]                    # or only this one
+    palette = "gruvbox"
+
+The background is the palette's background, exactly, wherever no glyph is
+drawn, so the wallpaper sits flush with bars and terminals in the same theme.
+Each colour of the scene becomes the theme's colour of that name (red for red,
+blue for blue, a mix for anything between), greys become its foreground, and
+what the scene draws dimly stays close to the background.
+
+`gruvbox` and `gruvbox-light` come with glyphbg. Any other theme is nine
+colours in the configuration file:
+
+    [palettes.mine]
+    bg = "#1d2021"
+    fg = "#ebdbb2"
+    red = "#fb4934"
+    orange = "#fe8019"              # optional: halfway from red to yellow
+    yellow = "#fabd2f"
+    green = "#b8bb26"
+    aqua = "#8ec07c"
+    blue = "#83a598"
+    purple = "#d3869b"
+
+`palette = "none"` under a scene gives it back its own colours. To see one
+before choosing it:
+
+    glyphbg snapshot ink ink.png --palette gruvbox
+
+The `eye` scene is not drawn in character cells and always keeps its own
+colours.
+
 ## Mixer
 
 ![The mixer in a floating window over the shark](docs/mixer.png)
@@ -126,6 +164,9 @@ The exact version is recorded in [`vendor/asciiwm`](vendor/asciiwm/README.md),
 beside upstream's notice.
 
 The mixer was inspired by AsciiWm's, but written for this project.
+
+The `gruvbox` palettes are the colours of
+[gruvbox](https://github.com/morhetz/gruvbox) by Pavel Pertsev.
 
 glyphbg is a separate project and is not affiliated with AsciiWm. Please report
 glyphbg problems here, not there.
