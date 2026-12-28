@@ -256,6 +256,11 @@ impl Session {
     /// Stop the wallpaper and run a span renderer of `castle` in its place, at
     /// full detail, with its orders in the test's hand.
     fn span_by_hand(&mut self) -> std::process::ChildStdin {
+        // On the layer the supervisor chose: which one shows above Sway's own
+        // wallpaper depends on the Sway version.
+        let theirs = self.renderers().pop().expect("a span renderer");
+        let mut words = theirs.split(' ').skip_while(|word| *word != "--layer");
+        let layer = words.nth(1).expect("its layer").to_owned();
         self.glyphbg(&["quit"]);
         eventually("the wallpaper is gone", || {
             self.renderers().is_empty() && self.pixel(10, 10) == SWAYBG
@@ -263,6 +268,7 @@ impl Session {
         let mut renderer = self
             .command(env!("CARGO_BIN_EXE_glyphbg"))
             .args(["span", "--scene", "castle", "--detail", "full"])
+            .args(["--layer", &layer])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
