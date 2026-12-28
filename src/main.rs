@@ -114,6 +114,8 @@ enum Cmd {
         frozen: bool,
         #[arg(long)]
         pointer: bool,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
     },
     /// Save the union canvas and each output's crop as PNGs; needs no Wayland
     #[command(hide = true)]
@@ -205,6 +207,7 @@ fn main() -> Result<()> {
             layer,
             frozen,
             pointer,
+            scale,
         }) => {
             return span::run(
                 span::Options {
@@ -212,6 +215,7 @@ fn main() -> Result<()> {
                     layer,
                     frozen,
                     pointer,
+                    scale,
                 },
                 &sway_socket()?,
             );
