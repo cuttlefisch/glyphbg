@@ -357,6 +357,21 @@ fn the_ready_made_sway_config_works() {
         // On top of Sway's own default configuration, where clashes would show.
         let config = s.path("full.conf");
         let stock = fs::read_to_string("/etc/sway/config").unwrap();
+        // The stock config may point `output * bg` at a wallpaper file that is
+        // not installed on the test machine, which would fail validation for a
+        // reason that has nothing to do with the bindings under test. Swap any
+        // such line for a solid colour.
+        let stock = stock
+            .lines()
+            .map(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    ["output", name, "bg", ..] => format!("output {name} bg #000000 solid_color"),
+                    _ => line.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         fs::write(
             &config,
             format!("{stock}\n{extra}\ninclude {}\n", include.display()),
