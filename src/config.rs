@@ -40,7 +40,7 @@ pub enum Layer {
     Bottom,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub scene: String,
@@ -53,6 +53,11 @@ pub struct Config {
     /// Draw one scene across the union of every monitor, so a creature can swim
     /// the whole desktop. Off by default: each monitor gets its own scene.
     pub span: bool,
+    /// Span render resolution as a fraction of native device pixels: 1.0 is
+    /// crisp, lower is coarser and cheaper (larger apparent glyphs).
+    pub render_scale: f32,
+    /// An optional `render_scale` override used while on battery.
+    pub battery_render_scale: Option<f32>,
     /// Keyed by connector ("DP-1") or by "make model serial".
     pub output: BTreeMap<String, OutputConfig>,
 }
@@ -74,6 +79,8 @@ impl Default for Config {
             detail: Detail::default(),
             layer: Layer::default(),
             span: false,
+            render_scale: 1.0,
+            battery_render_scale: None,
             output: BTreeMap::new(),
         }
     }
@@ -89,7 +96,22 @@ impl Config {
         if config.span && !config.output.is_empty() {
             eprintln!("glyphbg: [output.*] overrides are ignored while span = true");
         }
+        let valid = |s: f32| s.is_finite() && (0.1..=1.0).contains(&s);
+        if !valid(config.render_scale) {
+            bail!("render_scale must be between 0.1 and 1.0");
+        }
+        if config.battery_render_scale.is_some_and(|s| !valid(s)) {
+            bail!("battery_render_scale must be between 0.1 and 1.0");
+        }
         Ok(config)
+    }
+
+    /// The span render scale to use given the power state.
+    pub fn render_scale_for(&self, on_battery: bool) -> f32 {
+        match (on_battery, self.battery_render_scale) {
+            (true, Some(s)) => s,
+            _ => self.render_scale,
+        }
     }
 
     /// A missing file means the defaults, unless it was asked for by name.
@@ -151,6 +173,20 @@ mod tests {
         assert_eq!(c.scene_for("DP-1", "Dell U2720Q ABC"), "shark");
         assert_eq!(c.scene_for("DP-2", "Dell U2720Q ABC"), "koi");
         assert_eq!(c.scene_for("eDP-1", "BOE 1 2"), "eye");
+    }
+
+    #[test]
+    fn render_scale_defaults_validates_and_follows_power() {
+        assert_eq!(Config::default().render_scale, 1.0);
+        assert_eq!(Config::default().render_scale_for(true), 1.0);
+        let c = Config::parse("render_scale = 0.75\nbattery_render_scale = 0.5").unwrap();
+        assert_eq!(c.render_scale_for(false), 0.75);
+        assert_eq!(c.render_scale_for(true), 0.5);
+        // No battery override falls back to the normal scale.
+        assert_eq!(Config::parse("render_scale = 0.8").unwrap().render_scale_for(true), 0.8);
+        assert!(Config::parse("render_scale = 0").is_err());
+        assert!(Config::parse("render_scale = 1.5").is_err());
+        assert!(Config::parse("battery_render_scale = 2").is_err());
     }
 
     #[test]

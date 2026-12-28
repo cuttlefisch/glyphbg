@@ -39,6 +39,8 @@ pub struct Options {
     pub layer: Layer,
     pub frozen: bool,
     pub pointer: bool,
+    /// Render resolution as a fraction of native device pixels (0.1..=1.0).
+    pub scale: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +345,11 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     // The world geometry comes straight from Sway, in logical coordinates.
     let outputs = Ipc::connect(sway_socket)?.outputs()?;
     let geoms = geoms(&outputs);
-    let union = Union::of(&geoms).context("Sway reports no active outputs")?;
+    let mut union = Union::of(&geoms).context("Sway reports no active outputs")?;
+    // A render scale below 1 coarsens the whole canvas; the viewport upscales
+    // each output's crop back to its logical size, so the picture stays full
+    // screen, just cheaper and chunkier.
+    union.smax *= f64::from(options.scale.clamp(0.1, 1.0));
     let canvas_size = union.canvas();
     check_canvas(canvas_size)?;
 
@@ -982,6 +988,17 @@ mod tests {
         assert_eq!(intersect(a, right), Some((2000, 100, 100, 100)));
         // Disjoint boxes do not overlap.
         assert_eq!(intersect((0, 0, 10, 10), (100, 100, 10, 10)), None);
+    }
+
+    #[test]
+    fn render_scale_shrinks_the_canvas_but_not_the_aim() {
+        let g = [geom("A", 0.0, 0.0, 2000.0, 1000.0, 1.0)];
+        let mut u = Union::of(&g).unwrap();
+        u.smax *= 0.5;
+        assert_eq!(u.canvas(), (1000, 500));
+        assert_eq!(u.source(&g[0]), (0.0, 0.0, 1000.0, 500.0));
+        // Aim is in logical fractions, so a coarser canvas does not move it.
+        assert_eq!(u.aim((1000.0, 500.0)), (0.5, 0.5));
     }
 
     #[test]
