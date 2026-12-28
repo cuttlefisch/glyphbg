@@ -54,6 +54,23 @@ the two then alternate.
   sent nothing and no longer waited for. Its callback, when it comes, wakes it,
   and the next frame repaints all of it.
 
+- **Resolution.** `render_scale` (default 1.0 = native `smax`), with an
+  optional `battery_render_scale`, is the finest the canvas is drawn: a lower
+  value draws the whole canvas coarser and lets each viewport stretch its
+  output's part, trading sharpness for CPU. Under that, `detail` works as it
+  does for a single monitor. With `"auto"` the same governor weighs the CPU
+  time of each frame against the scene's frame time: over 60% of it, the canvas
+  is drawn at 1/1.5, 1/2 or 1/3 of that resolution, and after some 600 frames
+  with plenty of room it is refined a step again. `"light"` is always 1/2,
+  `"full"` never coarser. A canvas under 640x360 is left alone.
+
+  A change of level rebuilds the canvas in place: new buffers of the new size
+  and a new source rectangle for each viewport, which the compositor applies
+  together at the next commit, then a whole redraw. The scene carries on from
+  where it was. On three 4K monitors (`shark`, headless Sway) `"auto"` settled
+  at 1/1.5 within two seconds: a 42 MiB canvas for 94, and about 37% of a core
+  for about 75.
+
 ### Outside span mode
 
 The per-monitor renderer draws in device pixels as well: its buffer is the
@@ -119,9 +136,3 @@ above).
   exposes no cursor coordinates. Over a window the creature falls back to the
   focused window (`follow_focus`). Seeing the cursor over other apps' windows
   would need either an input-stealing overlay or compositor support Sway lacks.
-- A *dynamic* render-scale governor in span. The scale is a fixed setting
-  (`render_scale`, default 1.0 = native `smax`), with an optional
-  `battery_render_scale` override; a lower value renders the whole canvas
-  coarser and lets the viewport upscale each output's crop, trading quality for
-  CPU (useful on large unions or to run cheaply instead of freezing on battery).
-  An automatic governor that adapts to frame time is still future work.

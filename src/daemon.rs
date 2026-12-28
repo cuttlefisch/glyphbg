@@ -782,7 +782,8 @@ fn spawn_span(
         .arg("span")
         .args(["--scene", scene])
         .args(["--layer", &layer_name(layer)])
-        .args(["--scale", &format!("{scale}")]);
+        .args(["--scale", &format!("{scale}")])
+        .args(["--detail", &detail_name(config.detail)]);
     if !moving {
         command.arg("--frozen");
     }

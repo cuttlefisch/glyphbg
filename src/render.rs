@@ -64,7 +64,7 @@ pub fn frame_gap(pace: Duration, still_for: Duration, idle: Option<Duration>) ->
 }
 
 /// Picture coarseness: one drawn pixel per this many of the monitor's.
-const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+pub const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 
 /// The size to draw at for a monitor of this logical size.
 ///
@@ -82,7 +82,7 @@ const LIGHT: usize = 2;
 
 /// Coarsens the picture when drawing takes too much of the frame time, and
 /// refines it again once there has been plenty of room for a while.
-struct Governor {
+pub struct Governor {
     fixed: Option<usize>,
     level: usize,
     cost: f32,
@@ -91,7 +91,7 @@ struct Governor {
 }
 
 impl Governor {
-    fn new(detail: Detail) -> Self {
+    pub fn new(detail: Detail) -> Self {
         let fixed = match detail {
             Detail::Auto => None,
             Detail::Full => Some(0),
@@ -107,7 +107,12 @@ impl Governor {
     }
 
     /// Record one frame's CPU time. Returns whether the level changed.
-    fn weigh(&mut self, spent: Duration, budget: Duration) -> bool {
+    /// How coarse to draw now: one pixel for this many of the monitor's.
+    pub fn coarse(&self) -> f32 {
+        SCALES[self.level]
+    }
+
+    pub fn weigh(&mut self, spent: Duration, budget: Duration) -> bool {
         if self.fixed.is_some() {
             return false;
         }
@@ -276,7 +281,7 @@ fn parse_order(line: &str) -> Option<Order> {
     words.next().is_none().then_some(order)
 }
 
-fn cpu_time() -> Duration {
+pub fn cpu_time() -> Duration {
     let t = clock_gettime(ClockId::ThreadCPUTime);
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
@@ -374,7 +379,7 @@ pub fn run(options: Options) -> Result<()> {
         {
             state.resized = false;
             let coarse = match viewport {
-                Some(_) if w >= 640 && h >= 360 => SCALES[governor.level],
+                Some(_) if w >= 640 && h >= 360 => governor.coarse(),
                 _ => 1.0,
             };
             // Without a viewport the buffer is shown as it is, a pixel to a

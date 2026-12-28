@@ -128,6 +128,8 @@ enum Cmd {
         pointer: bool,
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        #[arg(long, value_enum, default_value = "auto")]
+        detail: config::Detail,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
         #[arg(long, value_parser = palette::Palette::from_arg)]
@@ -242,6 +244,7 @@ fn main() -> Result<()> {
             frozen,
             pointer,
             scale,
+            detail,
             idle_fps,
             palette,
         }) => {
@@ -252,6 +255,7 @@ fn main() -> Result<()> {
                     frozen,
                     pointer,
                     scale,
+                    detail,
                     idle: render::idle_gap(idle_fps),
                     palette,
                 },

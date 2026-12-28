@@ -138,7 +138,9 @@ Drawing uses the CPU. Most scenes stop completely once they have caught up with
 what they are watching. These 17 never rest while plugged in: `castle` `shrine`
 `titan` `wave` `phoenix` `hourglass` `hollow` `thunder` `clash` `angler` `shark`
 `python` `scorpion` `crocodile` `eagle` `manta` `tiger`. Expect them to take
-roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that.
+roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that,
+and `detail = "auto"`, the default, does so by itself when a frame takes most of
+its time to draw. Both hold in span mode, for the desktop as a whole.
 
 A scaled monitor is drawn in its own pixels, not Sway's logical ones, so the
 glyphs stay sharp and it costs what an unscaled monitor of as many pixels does.
