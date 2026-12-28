@@ -15,6 +15,7 @@ use crate::config::{Config, Layer, OnBattery, RANDOM, check_scene};
 use crate::control::{self, Reply, Request};
 use crate::power;
 use crate::scene;
+use crate::span::{self, OutputGeom};
 use crate::sway::{Event, Ipc, Layout, Output};
 
 /// Sway sends several events for one action; look once they settle.
@@ -107,12 +108,25 @@ struct Monitor {
     crashes: u32,
 }
 
+/// The one renderer that draws a single scene across every monitor.
+struct Span {
+    scene: String,
+    /// Chosen from the CLI, so a config reload doesn't undo it.
+    chosen: bool,
+    renderer: Option<Renderer>,
+    crashes: u32,
+    /// The output geometry the live renderer was built for; a change rebuilds it.
+    outputs: Vec<OutputGeom>,
+}
+
 struct Daemon {
     config: Config,
     config_path: Option<PathBuf>,
     layer: Layer,
     sway: Ipc,
     monitors: BTreeMap<String, Monitor>,
+    /// Set when the configuration asks for span mode, instead of `monitors`.
+    span: Option<Span>,
     layout: Layout,
     on_battery: bool,
     paused: bool,
@@ -163,6 +177,13 @@ pub fn run(config_path: Option<PathBuf>, sway_socket: &Path) -> Result<()> {
         }
     });
 
+    let span = config.span.then(|| Span {
+        scene: resolve(&config.scene, 0),
+        chosen: false,
+        renderer: None,
+        crashes: 0,
+        outputs: Vec::new(),
+    });
     let mut daemon = Daemon {
         layout: sway.layout()?,
         config,
@@ -170,6 +191,7 @@ pub fn run(config_path: Option<PathBuf>, sway_socket: &Path) -> Result<()> {
         layer,
         sway,
         monitors: BTreeMap::new(),
+        span,
         on_battery,
         paused: false,
         next_id: 0,
@@ -276,6 +298,19 @@ impl Daemon {
 
     fn sync_outputs(&mut self) -> Result<()> {
         let outputs = self.sway.outputs()?;
+        if self.span.is_some() {
+            let geoms = span::geoms(&outputs);
+            let span = self.span.as_mut().unwrap();
+            // Any change to the union or an output's placement rebuilds the
+            // canvas and every viewport, so restart the one renderer.
+            if geoms != span.outputs {
+                span.outputs = geoms;
+                span.renderer = None;
+            }
+            self.apply();
+            self.aim_span();
+            return Ok(());
+        }
         self.monitors
             .retain(|name, _| outputs.iter().any(|o| &o.name == name));
         for (i, output) in outputs.into_iter().enumerate() {
@@ -305,6 +340,25 @@ impl Daemon {
 
     /// Bring every monitor to the state it should be in.
     fn apply(&mut self) {
+        if self.span.is_some() {
+            // In span mode fullscreen only counts when it covers every output.
+            let covered = self.layout.all_covered;
+            let show = wanted(&self.config, self.on_battery, self.paused, covered);
+            let moving = show == Show::Moving;
+            let span = self.span.as_mut().unwrap();
+            let mut spawn = false;
+            match show {
+                Show::Nothing => span.renderer = None,
+                _ => match span.renderer.as_mut() {
+                    Some(r) => r.set_moving(moving),
+                    None => spawn = span.crashes < MAX_CRASHES,
+                },
+            }
+            if spawn {
+                self.start_span(moving);
+            }
+            return;
+        }
         let names: Vec<String> = self.monitors.keys().cloned().collect();
         for name in names {
             let covered = self.layout.covers(&name);
@@ -343,11 +397,37 @@ impl Daemon {
         }
     }
 
+    fn start_span(&mut self, moving: bool) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let scene = self.span.as_ref().unwrap().scene.clone();
+        match spawn_span(&self.config, self.layer, &scene, moving, id, &self.tx) {
+            Ok(renderer) => {
+                self.span.as_mut().unwrap().renderer = Some(renderer);
+                self.aim_span();
+            }
+            Err(e) => {
+                eprintln!("glyphbg: span: {e:#}");
+                self.span.as_mut().unwrap().crashes = MAX_CRASHES;
+            }
+        }
+    }
+
     fn restart(&mut self, name: &str) {
         let covered = self.layout.covers(name);
         let show = wanted(&self.config, self.on_battery, self.paused, covered);
         if show != Show::Nothing {
             self.start(name, show == Show::Moving);
+        }
+    }
+
+    fn restart_span(&mut self) {
+        if let Some(span) = self.span.as_mut() {
+            span.renderer = None;
+        }
+        let show = wanted(&self.config, self.on_battery, self.paused, self.layout.all_covered);
+        if show != Show::Nothing {
+            self.start_span(show == Show::Moving);
         }
     }
 
@@ -359,6 +439,22 @@ impl Daemon {
     }
 
     fn renderer_gone(&mut self, id: u64) {
+        if self.span.is_some() {
+            let span = self.span.as_mut().unwrap();
+            if span.renderer.as_ref().is_some_and(|r| r.id == id) {
+                let healthy = span.renderer.as_ref().is_some_and(|r| r.started.elapsed() > HEALTHY_AFTER);
+                span.renderer = None;
+                span.crashes = if healthy { 1 } else { span.crashes + 1 };
+                if span.crashes >= MAX_CRASHES {
+                    eprintln!("glyphbg: span scene {:?} keeps failing, giving up on it", span.scene);
+                }
+            }
+            // An unplugged monitor also ends the renderer, so take stock.
+            if self.sync_outputs().is_err() {
+                let _ = self.tx.send(Msg::SwayGone);
+            }
+            return;
+        }
         let Some(m) = self
             .monitors
             .values_mut()
@@ -386,6 +482,10 @@ impl Daemon {
     }
 
     fn aim_all(&mut self) {
+        if self.span.is_some() {
+            self.aim_span();
+            return;
+        }
         let names: Vec<String> = self.monitors.keys().cloned().collect();
         for name in names {
             self.aim(&name);
@@ -404,10 +504,58 @@ impl Daemon {
         }
     }
 
+    /// Point the span renderer at the focused window, in union coordinates.
+    fn aim_span(&mut self) {
+        if !self.config.follow_focus {
+            return;
+        }
+        let Some(focus) = self.layout.focus else {
+            return;
+        };
+        let Some(span) = self.span.as_mut() else {
+            return;
+        };
+        if let Some((x, y)) = span::aim(&span.outputs, focus)
+            && let Some(r) = &mut span.renderer
+        {
+            r.tell(format_args!("aim {x:.4} {y:.4}"));
+        }
+    }
+
     fn reload(&mut self) -> Result<()> {
         let config = Config::load(self.config_path.as_deref())?;
         self.layer = effective_layer(config.layer, self.sway.version()?);
+        let flip = config.span != self.span.is_some();
         self.config = config;
+        if flip {
+            // Switching modes: drop everything and rebuild from scratch.
+            self.monitors.clear();
+            self.span = self.config.span.then(|| Span {
+                scene: resolve(&self.config.scene, 0),
+                chosen: false,
+                renderer: None,
+                crashes: 0,
+                outputs: Vec::new(),
+            });
+            return self.sync_outputs();
+        }
+        if self.span.is_some() {
+            {
+                let scene = if self.config.scene == RANDOM {
+                    None
+                } else {
+                    Some(resolve(&self.config.scene, 0))
+                };
+                let span = self.span.as_mut().unwrap();
+                span.crashes = 0;
+                if let (false, Some(s)) = (span.chosen, scene) {
+                    span.scene = s;
+                }
+            }
+            self.apply();
+            self.restart_span();
+            return Ok(());
+        }
         for (i, m) in self.monitors.values_mut().enumerate() {
             m.crashes = 0;
             let configured = self.config.scene_for(&m.output.name, &m.output.identity());
@@ -421,6 +569,20 @@ impl Daemon {
     }
 
     fn change(&mut self, output: Option<&str>, pick: impl Fn(&str, usize) -> String) -> Result<String> {
+        if self.span.is_some() {
+            let mut report = {
+                let span = self.span.as_mut().unwrap();
+                span.scene = pick(&span.scene, 0);
+                span.chosen = true;
+                span.crashes = 0;
+                format!("span: {}", span.scene)
+            };
+            if output.is_some() {
+                report.push_str(" (--output is ignored in span mode)");
+            }
+            self.restart_span();
+            return Ok(report);
+        }
         let names: Vec<String> = match output {
             Some(o) if self.monitors.contains_key(o) => vec![o.to_owned()],
             Some(o) => bail!("no active output called {o:?}"),
@@ -473,6 +635,16 @@ impl Daemon {
             if self.on_battery { "battery" } else { "mains" },
             if self.paused { " (paused)" } else { "" }
         )];
+        if let Some(span) = &self.span {
+            let state = match &span.renderer {
+                Some(r) if r.moving => "moving",
+                Some(_) => "still",
+                None if span.crashes >= MAX_CRASHES => "failed",
+                None => "hidden",
+            };
+            lines.push(format!("span: {} ({state})", span.scene));
+            return lines.join("\n");
+        }
         for (name, m) in &self.monitors {
             let state = match &m.renderer {
                 Some(r) if r.moving => "moving",
@@ -486,6 +658,22 @@ impl Daemon {
     }
 }
 
+fn layer_name(layer: Layer) -> String {
+    use clap::ValueEnum;
+    layer
+        .to_possible_value()
+        .map(|v| v.get_name().to_owned())
+        .unwrap_or_default()
+}
+
+fn detail_name(detail: crate::config::Detail) -> String {
+    use clap::ValueEnum;
+    detail
+        .to_possible_value()
+        .map(|v| v.get_name().to_owned())
+        .unwrap_or_default()
+}
+
 fn spawn(
     config: &Config,
     layer: Layer,
@@ -495,21 +683,44 @@ fn spawn(
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
-    use clap::ValueEnum;
-    let value =
-        |v: Option<clap::builder::PossibleValue>| v.map(|v| v.get_name().to_owned()).unwrap_or_default();
     let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
     command
         .arg("render")
         .args(["--output", output, "--scene", scene])
-        .args(["--detail", &value(config.detail.to_possible_value())])
-        .args(["--layer", &value(layer.to_possible_value())]);
+        .args(["--detail", &detail_name(config.detail)])
+        .args(["--layer", &layer_name(layer)]);
     if !moving {
         command.arg("--frozen");
     }
     if config.follow_pointer {
         command.arg("--pointer");
     }
+    spawn_renderer(command, moving, id, tx)
+}
+
+fn spawn_span(
+    config: &Config,
+    layer: Layer,
+    scene: &str,
+    moving: bool,
+    id: u64,
+    tx: &Sender<Msg>,
+) -> Result<Renderer> {
+    let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
+    command
+        .arg("span")
+        .args(["--scene", scene])
+        .args(["--layer", &layer_name(layer)]);
+    if !moving {
+        command.arg("--frozen");
+    }
+    if config.follow_pointer {
+        command.arg("--pointer");
+    }
+    spawn_renderer(command, moving, id, tx)
+}
+
+fn spawn_renderer(mut command: Command, moving: bool, id: u64, tx: &Sender<Msg>) -> Result<Renderer> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -560,6 +771,15 @@ mod tests {
         assert_eq!(wanted(&c, false, false, true), Show::Still);
         c.pause_when_fullscreen = false;
         assert_eq!(wanted(&c, false, false, true), Show::Moving);
+    }
+
+    #[test]
+    fn span_freezes_only_when_every_output_is_covered() {
+        // Span mode feeds `all_covered` as the `covered` flag: a window
+        // fullscreen on one output among several must not freeze the scene.
+        let c = Config::default();
+        assert_eq!(wanted(&c, false, false, false), Show::Moving);
+        assert_eq!(wanted(&c, false, false, true), Show::Still);
     }
 
     #[test]

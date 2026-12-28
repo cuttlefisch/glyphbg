@@ -50,6 +50,9 @@ pub struct Config {
     pub follow_pointer: bool,
     pub detail: Detail,
     pub layer: Layer,
+    /// Draw one scene across the union of every monitor, so a creature can swim
+    /// the whole desktop. Off by default: each monitor gets its own scene.
+    pub span: bool,
     /// Keyed by connector ("DP-1") or by "make model serial".
     pub output: BTreeMap<String, OutputConfig>,
 }
@@ -70,6 +73,7 @@ impl Default for Config {
             follow_pointer: true,
             detail: Detail::default(),
             layer: Layer::default(),
+            span: false,
             output: BTreeMap::new(),
         }
     }
@@ -81,6 +85,9 @@ impl Config {
         check_scene(&config.scene)?;
         for (name, output) in &config.output {
             check_scene(&output.scene).with_context(|| format!("output {name:?}"))?;
+        }
+        if config.span && !config.output.is_empty() {
+            eprintln!("glyphbg: [output.*] overrides are ignored while span = true");
         }
         Ok(config)
     }

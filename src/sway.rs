@@ -55,6 +55,18 @@ pub struct Output {
     #[serde(default)]
     pub active: bool,
     pub rect: Rect,
+    #[serde(default = "one")]
+    pub scale: f64,
+    #[serde(default = "normal")]
+    pub transform: String,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn normal() -> String {
+    "normal".into()
 }
 
 impl Output {
