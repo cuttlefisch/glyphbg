@@ -204,6 +204,42 @@ impl Session {
         before != self.shot(area)
     }
 
+    /// Where Sway has put an output, as a grim area: "x,y WxH".
+    fn area(&self, output: &str) -> String {
+        let out = self
+            .command("swaymsg")
+            .args(["-t", "get_outputs", "--raw"])
+            .stdout(Stdio::piped())
+            .output()
+            .expect("swaymsg");
+        let outputs: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        let found = outputs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["name"] == output);
+        let r = &found.unwrap_or_else(|| panic!("no output {output}"))["rect"];
+        format!("{},{} {}x{}", r["x"], r["y"], r["width"], r["height"])
+    }
+
+    /// The command lines of this session's renderers.
+    fn renderers(&self) -> Vec<String> {
+        let ours = format!("XDG_RUNTIME_DIR={}", self.dir.path().display());
+        let mut found = Vec::new();
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            let read = |file: &str| fs::read(process.path().join(file)).unwrap_or_default();
+            if !read("environ").split(|b| *b == 0).any(|v| v == ours.as_bytes()) {
+                continue;
+            }
+            let line = read("cmdline");
+            let args: Vec<_> = line.split(|b| *b == 0).map(String::from_utf8_lossy).collect();
+            if matches!(args.get(1).map(AsRef::as_ref), Some("span" | "render")) {
+                found.push(args.join(" "));
+            }
+        }
+        found
+    }
+
     fn plug(&self, online: bool) {
         fs::write(self.path("power/AC/online"), if online { "1" } else { "0" }).unwrap();
     }
@@ -470,6 +506,86 @@ fn a_scene_is_drawn_in_its_palette() {
     let s = Session::start("scene = 'castle'\nspan = true\npalette = 'gruvbox'");
     assert_eq!(s.ground("0,0 1280x720"), GRUVBOX_BG);
     assert_eq!(s.ground(OTHER), GRUVBOX_BG);
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_follows_a_monitor_going_and_coming() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    eventually("both monitors move", || s.is_moving() && s.moves(OTHER));
+    s.sway("output HEADLESS-2 disable");
+    // The scene is rebuilt for the one monitor that is left; a renderer that
+    // cannot be is given up on after a few tries.
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+    eventually("the monitor that is left moves", || s.is_moving());
+    s.sway("output HEADLESS-2 enable");
+    eventually("both monitors move again", || s.is_moving() && s.moves(OTHER));
+    s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_fills_a_monitor_on_its_side() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    // 800x600 turned a quarter: 600 wide and 800 tall.
+    s.sway("output HEADLESS-2 transform 90");
+    const TURNED: &str = "1280,0 600x800";
+    assert_eq!(s.area("HEADLESS-2"), TURNED);
+    eventually("the turned monitor moves", || s.moves(TURNED) && s.is_moving());
+    // To its last corner, which is below where the monitor used to end.
+    assert_ne!(s.pixel(1280 + 595, 795), SWAYBG);
+    assert_ne!(s.pixel(1280 + 5, 795), SWAYBG);
+    s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_fills_monitors_of_unlike_scale() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    // 800x600 at 1.5 is 533 and a third wide: not a whole number of pixels.
+    s.sway("output HEADLESS-2 scale 1.5");
+    const SCALED: &str = "1280,0 533x400";
+    assert_eq!(s.area("HEADLESS-2"), SCALED);
+    eventually("both monitors move", || s.moves(SCALED) && s.is_moving());
+    assert_ne!(s.pixel(1280 + 530, 397), SWAYBG, "the far corner is not covered");
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_covers_three_monitors_in_a_row() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    s.sway("create_output");
+    s.sway("output HEADLESS-3 resolution 800x600 position 2080 0");
+    const THIRD: &str = "2080,0 800x600";
+    assert_eq!(s.area("HEADLESS-3"), THIRD);
+    eventually("all three monitors move", || {
+        s.is_moving() && s.moves(OTHER) && s.moves(THIRD)
+    });
+    s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_takes_the_battery_scale_on_battery() {
+    let s = Session::start(
+        "scene = 'castle'\nspan = true\non_battery = 'run'\nrender_scale = 1.0\nbattery_render_scale = 0.5",
+    );
+    let scale = |want: &str| {
+        let renderers = s.renderers();
+        renderers.len() == 1 && renderers[0].contains(&format!("--scale {want} "))
+    };
+    eventually("the renderer draws at full scale", || scale("1"));
+    s.plug(false);
+    s.wait_status("power: battery");
+    eventually("the renderer is restarted at the battery scale", || scale("0.5"));
+    eventually("and goes on moving", || s.is_moving() && s.moves(OTHER));
+    s.plug(true);
+    s.wait_status("power: mains");
+    eventually("back on mains it draws at full scale again", || scale("1"));
+    eventually("and goes on moving", || s.is_moving());
 }
 
 #[test]
