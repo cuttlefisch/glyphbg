@@ -1161,8 +1161,16 @@ mod tests {
             let mut u = Union::of(&g).unwrap();
             u.smax *= scale;
             let canvas = u.canvas();
+            // The exact rectangle fits, so nothing is cut off or stretched...
+            let (sx, sy, sw, sh) = u.source(&g[0]);
+            assert!(
+                sx + sw <= f64::from(canvas.0) && sy + sh <= f64::from(canvas.1),
+                "{scale}"
+            );
+            // ...and what the viewport is given fits the output's own buffer.
             let dev = u.device_rect(&g[0], canvas);
             let (x, y, w, h) = u.source_in(&g[0], dev);
+            assert_eq!((w, h), (sw, sh), "{scale}");
             assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0, "{scale}");
             assert!(x + w <= f64::from(dev.2) && y + h <= f64::from(dev.3), "{scale}");
             assert!(dev.0 + dev.2 <= canvas.0 && dev.1 + dev.3 <= canvas.1, "{scale}");
