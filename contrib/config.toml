@@ -34,9 +34,10 @@ layer = "auto"
 # the single `scene` above is used and the [output.*] overrides below are ignored.
 # span = true
 
-# Span render resolution, as a fraction of native device pixels: 1.0 is crisp,
+# Render resolution, as a fraction of the monitor's own pixels: 1.0 is crisp,
 # lower is coarser and cheaper to draw (larger apparent glyphs). Optionally drop
 # to a cheaper value while on battery (only matters with on_battery = "run").
+# A scaled monitor is drawn in its own pixels too, not Sway's logical ones.
 # render_scale = 1.0
 # battery_render_scale = 0.5
 

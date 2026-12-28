@@ -19,6 +19,9 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
@@ -37,6 +40,8 @@ pub struct Options {
     pub idle: Option<Duration>,
     /// Draw in these colours instead of the scene's own.
     pub palette: Option<Palette>,
+    /// Render resolution as a fraction of the monitor's own pixels (0.1..=1.0).
+    pub scale: f32,
 }
 
 /// How long the aim must hold still before a scene is slowed to the idle rate.
@@ -58,8 +63,21 @@ pub fn frame_gap(pace: Duration, still_for: Duration, idle: Option<Duration>) ->
     }
 }
 
-/// Picture coarseness: one drawn pixel per this many logical ones.
+/// Picture coarseness: one drawn pixel per this many of the monitor's.
 const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+
+/// The size to draw at for a monitor of this logical size.
+///
+/// `density` is how many of the monitor's pixels there are to a logical one,
+/// times the render scale: at 1.5 a 1280-wide monitor is drawn 1920 wide, one
+/// pixel for each of its own, and the viewport shows that 1280 wide again.
+/// Drawn at the logical size instead, the compositor has to stretch the picture
+/// and the glyphs go soft. `coarse` is the governor's: a pixel drawn for that
+/// many of the monitor's. Rounded as the fractional-scale protocol says.
+fn buffer_size((w, h): (i32, i32), density: f64, coarse: f32) -> (i32, i32) {
+    let side = |logical: i32| ((f64::from(logical) * density / f64::from(coarse)).round() as i32).max(1);
+    (side(w), side(h))
+}
 const LIGHT: usize = 2;
 
 /// Coarsens the picture when drawing takes too much of the frame time, and
@@ -177,12 +195,18 @@ struct Globals {
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
-    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    /// Each output with its name and its whole-number scale.
+    outputs: Vec<(wl_output::WlOutput, Option<String>, i32)>,
 }
 
 struct State {
     globals: Globals,
     follow_pointer: bool,
+    /// The output this renderer draws on, once chosen.
+    ours: Option<wl_output::WlOutput>,
+    /// The scale the compositor asks this surface to be drawn at, when it says.
+    preferred: Option<f64>,
     /// Logical size of the monitor, once known.
     size: Option<(i32, i32)>,
     resized: bool,
@@ -209,6 +233,19 @@ impl State {
             self.pointer = Some(((x / f64::from(w)) as f32, (y / f64::from(h)) as f32));
             self.stir();
         }
+    }
+
+    /// How many of the monitor's pixels there are to a logical one: what the
+    /// compositor asks for, which may be a fraction, or else the output's own
+    /// whole-number scale.
+    fn density(&self) -> f64 {
+        let whole = self
+            .globals
+            .outputs
+            .iter()
+            .find(|o| Some(&o.0) == self.ours.as_ref());
+        self.preferred
+            .unwrap_or_else(|| whole.map_or(1.0, |o| f64::from(o.2.max(1))))
     }
 
     /// The aim moved: draw, and at full speed.
@@ -258,6 +295,8 @@ pub fn run(options: Options) -> Result<()> {
     let mut state = State {
         globals: Globals::default(),
         follow_pointer: options.pointer,
+        ours: None,
+        preferred: None,
         size: None,
         resized: false,
         closed: false,
@@ -277,9 +316,10 @@ pub fn run(options: Options) -> Result<()> {
         .globals
         .outputs
         .iter()
-        .find(|(_, name)| name.as_deref() == Some(&options.output))
-        .map(|(o, _)| o.clone())
+        .find(|(_, name, _)| name.as_deref() == Some(&options.output))
+        .map(|(o, _, _)| o.clone())
         .with_context(|| format!("no output called {:?}", options.output))?;
+    state.ours = Some(output.clone());
     let compositor = state.globals.compositor.clone().context("no wl_compositor")?;
     let shm = state.globals.shm.clone().context("no wl_shm")?;
     let shell = state
@@ -294,6 +334,12 @@ pub fn run(options: Options) -> Result<()> {
         .viewporter
         .as_ref()
         .map(|v| v.get_viewport(&surface, &qh, ()));
+    // Kept for as long as the surface: it is how the compositor tells the scale.
+    let _fraction = state
+        .globals
+        .fractional
+        .as_ref()
+        .map(|f| f.get_fractional_scale(&surface, &qh, ()));
     let layer = match options.layer {
         Layer::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
         Layer::Auto | Layer::Background => zwlr_layer_shell_v1::Layer::Background,
@@ -327,11 +373,17 @@ pub fn run(options: Options) -> Result<()> {
             && let Some((w, h)) = state.size
         {
             state.resized = false;
-            let scale = match viewport {
+            let coarse = match viewport {
                 Some(_) if w >= 640 && h >= 360 => SCALES[governor.level],
                 _ => 1.0,
             };
-            let (bw, bh) = ((w as f32 / scale).ceil() as i32, (h as f32 / scale).ceil() as i32);
+            // Without a viewport the buffer is shown as it is, a pixel to a
+            // logical one, so it cannot be any other size.
+            let density = match viewport {
+                Some(_) => state.density() * f64::from(options.scale.clamp(0.1, 1.0)),
+                None => 1.0,
+            };
+            let (bw, bh) = buffer_size((w, h), density, coarse);
             if let Some(v) = &viewport {
                 v.set_destination(w, h);
             }
@@ -491,8 +543,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             g.layer_shell = Some(registry.bind(name, 1, qh, ()));
         } else if interface == wp_viewporter::WpViewporter::interface().name {
             g.viewporter = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1::interface().name {
+            g.fractional = Some(registry.bind(name, 1, qh, ()));
         } else if interface == wl_output::WlOutput::interface().name && version >= 4 {
-            g.outputs.push((registry.bind(name, 4, qh, ()), None));
+            g.outputs.push((registry.bind(name, 4, qh, ()), None, 1));
         } else if interface == wl_seat::WlSeat::interface().name && version >= 3 && state.follow_pointer {
             registry.bind::<wl_seat::WlSeat, _, _>(name, 3, qh, ());
         }
@@ -508,10 +562,40 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event
-            && let Some(o) = state.globals.outputs.iter_mut().find(|(o, _)| o == output)
-        {
-            o.1 = Some(name);
+        let Some(o) = state.globals.outputs.iter_mut().find(|(o, _, _)| o == output) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Name { name } => o.1 = Some(name),
+            wl_output::Event::Scale { factor } if o.2 != factor => {
+                o.2 = factor;
+                // Ours, with no finer word from the compositor: draw to it.
+                if state.ours.as_ref() == Some(output) && state.preferred.is_none() {
+                    state.resized = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // In 120ths, so that every scale a compositor offers is a whole number.
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let before = state.density();
+            state.preferred = Some(f64::from(scale) / 120.0);
+            // Often only what the output's own scale already said.
+            if state.density() != before {
+                state.resized = true;
+            }
         }
     }
 }
@@ -645,6 +729,7 @@ delegate_noop!(State: wl_region::WlRegion);
 delegate_noop!(State: wl_shm_pool::WlShmPool);
 delegate_noop!(State: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(State: wp_viewporter::WpViewporter);
+delegate_noop!(State: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(State: wp_viewport::WpViewport);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_surface::WlSurface);
@@ -682,6 +767,24 @@ mod tests {
         assert_eq!(frame_gap(pace, IDLE_AFTER * 9, None), pace);
         // A scene reacts to a move for about 115 frames, at 36 ms at its slowest.
         assert!(IDLE_AFTER > pace * 115);
+    }
+
+    #[test]
+    fn a_monitor_is_drawn_in_its_own_pixels() {
+        // A pixel to a logical one where they are the same thing.
+        assert_eq!(buffer_size((1920, 1080), 1.0, 1.0), (1920, 1080));
+        // A 2560x1440 panel at 1.5 is 1707x960 to Sway; drawn 1707 wide it was
+        // stretched by half again, which is what made scaled monitors soft.
+        assert_eq!(buffer_size((1707, 960), 1.5, 1.0), (2561, 1440));
+        assert_eq!(buffer_size((1280, 720), 2.0, 1.0), (2560, 1440));
+        // A render scale of a half brings a doubled monitor back to what it was.
+        assert_eq!(buffer_size((1280, 720), 2.0 * 0.5, 1.0), (1280, 720));
+        // The governor coarsens from there, whatever the monitor's scale.
+        assert_eq!(buffer_size((1280, 720), 1.5, 1.5), (1280, 720));
+        assert_eq!(buffer_size((1920, 1080), 1.0, 3.0), (640, 360));
+        // Halves round away from nothing, and nothing is never the answer.
+        assert_eq!(buffer_size((801, 601), 1.25, 1.0), (1001, 751));
+        assert_eq!(buffer_size((3, 3), 0.1, 3.0), (1, 1));
     }
 
     #[test]

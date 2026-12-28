@@ -222,8 +222,8 @@ impl Session {
         format!("{},{} {}x{}", r["x"], r["y"], r["width"], r["height"])
     }
 
-    /// The command lines of this session's renderers.
-    fn renderers(&self) -> Vec<String> {
+    /// This session's renderers: where each is under /proc, and its command line.
+    fn renderer_processes(&self) -> Vec<(PathBuf, String)> {
         let ours = format!("XDG_RUNTIME_DIR={}", self.dir.path().display());
         let mut found = Vec::new();
         for process in fs::read_dir("/proc").unwrap().flatten() {
@@ -234,10 +234,37 @@ impl Session {
             let line = read("cmdline");
             let args: Vec<_> = line.split(|b| *b == 0).map(String::from_utf8_lossy).collect();
             if matches!(args.get(1).map(AsRef::as_ref), Some("span" | "render")) {
-                found.push(args.join(" "));
+                found.push((process.path(), args.join(" ")));
             }
         }
         found
+    }
+
+    /// The command lines of this session's renderers.
+    fn renderers(&self) -> Vec<String> {
+        let found = self.renderer_processes();
+        found.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// The size in bytes of each frame an output's renderer holds, as mapped:
+    /// four bytes a pixel, to the next whole page. See `frame`.
+    fn frames(&self, output: &str) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        for (process, line) in self.renderer_processes() {
+            if !line.contains(&format!("--output {output} ")) {
+                continue;
+            }
+            let maps = fs::read_to_string(process.join("maps")).unwrap_or_default();
+            // "7f2c1a000000-7f2c1a384000 rw-s 00000000 00:01 2053 /memfd:glyphbg (deleted)"
+            for map in maps.lines().filter(|l| l.contains("/memfd:glyphbg")) {
+                let range = map.split(' ').next().and_then(|r| r.split_once('-'));
+                let address = |hex: &str| usize::from_str_radix(hex, 16).ok();
+                if let Some((Some(from), Some(to))) = range.map(|(a, b)| (address(a), address(b))) {
+                    sizes.push(to - from);
+                }
+            }
+        }
+        sizes
     }
 
     fn plug(&self, online: bool) {
@@ -247,6 +274,11 @@ impl Session {
     fn wait_status(&self, text: &str) {
         eventually(text, || self.glyphbg(&["status"]).contains(text));
     }
+}
+
+/// What `Session::frames` reports for a frame of this many pixels.
+fn frame(w: usize, h: usize) -> usize {
+    (w * h * 4).next_multiple_of(4096)
 }
 
 /// Headless Sway has no mouse, so plug in a virtual one.
@@ -586,6 +618,99 @@ fn span_takes_the_battery_scale_on_battery() {
     s.wait_status("power: mains");
     eventually("back on mains it draws at full scale again", || scale("1"));
     eventually("and goes on moving", || s.is_moving());
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn a_scaled_monitor_is_drawn_in_its_own_pixels() {
+    // Full detail, so that the governor does not choose the sizes.
+    let s = Session::start("scene = 'castle'\ndetail = 'full'");
+    let on_first = |line: &&String| line.contains("--output HEADLESS-1 ");
+    eventually("each monitor has its two frames", || {
+        s.frames("HEADLESS-1") == [frame(1280, 720); 2] && s.frames("HEADLESS-2") == [frame(800, 600); 2]
+    });
+    // A 1600x900 panel at 1.25 is 1280x720 to Sway, which is what the monitor
+    // was before: drawn at that size it would be stretched by a quarter, and
+    // soft. Only frames of the panel's own size are right.
+    s.sway("output HEADLESS-1 resolution 1600x900 scale 1.25");
+    assert_eq!(s.area("HEADLESS-1"), "0,0 1280x720");
+    eventually("the monitor is drawn in its own pixels", || {
+        s.frames("HEADLESS-1") == [frame(1600, 900); 2] && s.is_moving()
+    });
+
+    // A renderer that starts on a scaled monitor does the same.
+    s.glyphbg(&["set", "shrine", "--output", "HEADLESS-1"]);
+    eventually("a new renderer draws in them too", || {
+        s.renderers()
+            .iter()
+            .filter(on_first)
+            .all(|line| line.contains("--scene shrine "))
+            && s.frames("HEADLESS-1") == [frame(1600, 900); 2]
+    });
+
+    // Turned a quarter as well: 720 wide and 1280 tall to Sway.
+    s.sway("output HEADLESS-1 transform 90");
+    const TURNED: &str = "0,0 720x1280";
+    assert_eq!(s.area("HEADLESS-1"), TURNED);
+    eventually(
+        "turned, it is covered to its last corner in as many pixels",
+        || s.pixel(715, 1275) != SWAYBG && s.moves(TURNED) && s.frames("HEADLESS-1") == [frame(900, 1600); 2],
+    );
+    s.wait_status("HEADLESS-1: shrine (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn a_render_scale_applies_to_each_monitor() {
+    let s = Session::start("scene = 'castle'\ndetail = 'full'\nrender_scale = 0.5");
+    eventually("each monitor is drawn at half its size", || {
+        s.frames("HEADLESS-1") == [frame(640, 360); 2] && s.frames("HEADLESS-2") == [frame(400, 300); 2]
+    });
+    // And still fills each monitor to its last corner.
+    assert_ne!(s.pixel(1275, 715), SWAYBG);
+    assert_ne!(s.pixel(1280 + 795, 595), SWAYBG);
+    eventually("both monitors move", || s.is_moving() && s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn each_monitor_takes_the_battery_scale_on_battery() {
+    let s = Session::start("scene = 'castle'\non_battery = 'run'\nbattery_render_scale = 0.5");
+    let scale = |want: &str| {
+        let renderers = s.renderers();
+        renderers.len() == 2 && renderers.iter().all(|r| r.contains(&format!("--scale {want} ")))
+    };
+    eventually("both renderers draw at full scale", || scale("1"));
+    s.plug(false);
+    s.wait_status("power: battery");
+    eventually("both are restarted at the battery scale", || scale("0.5"));
+    eventually("and go on moving", || s.is_moving() && s.moves(OTHER));
+    s.plug(true);
+    s.wait_status("power: mains");
+    eventually("back on mains they draw at full scale again", || scale("1"));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn a_frozen_monitor_is_not_restarted_for_the_battery_scale() {
+    let s = Session::start("scene = 'castle'\nbattery_render_scale = 0.5");
+    eventually("both renderers are up", || s.renderers().len() == 2);
+    s.plug(false);
+    // By the time the status says so, any new renderer has been started.
+    s.wait_status("HEADLESS-1: castle (still)");
+    s.wait_status("HEADLESS-2: castle (still)");
+    let renderers = s.renderers();
+    assert!(
+        renderers.iter().all(|r| r.contains("--scale 1 ")),
+        "{renderers:?}"
+    );
+    assert_eq!(renderers.len(), 2, "{renderers:?}");
+    s.plug(true);
+    s.wait_status("power: mains");
+    eventually("both go on from where they stopped", || {
+        s.is_moving() && s.moves(OTHER)
+    });
+    assert!(s.renderers().iter().all(|r| r.contains("--scale 1 ")));
 }
 
 #[test]

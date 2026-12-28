@@ -112,6 +112,8 @@ enum Cmd {
         /// Nine colours, as `Palette::to_arg` writes them
         #[arg(long, value_parser = palette::Palette::from_arg)]
         palette: Option<palette::Palette>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
     },
     /// Draw one scene across every monitor (started by the daemon)
     #[command(hide = true)]
@@ -220,6 +222,7 @@ fn main() -> Result<()> {
             pointer,
             idle_fps,
             palette,
+            scale,
         }) => {
             return render::run(render::Options {
                 output,
@@ -230,6 +233,7 @@ fn main() -> Result<()> {
                 pointer,
                 idle: render::idle_gap(idle_fps),
                 palette,
+                scale,
             });
         }
         Some(Cmd::Span {
