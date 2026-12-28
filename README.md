@@ -1,5 +1,7 @@
 # glyphbg
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+
 Live ASCII wallpapers for [Sway](https://swaywm.org). The creatures watch the
 window you are using, on every monitor, and hold still when you unplug.
 
