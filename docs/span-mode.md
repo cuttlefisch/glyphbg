@@ -82,6 +82,12 @@ window covers *every* output.
 
 ## Out of scope (for now)
 
+- Tracking the pointer while it is over a window. Like the per-monitor renderer,
+  span reads the mouse only over bare wallpaper: a Background-layer surface is
+  told the pointer position only while it is over that surface, and Sway's IPC
+  exposes no cursor coordinates. Over a window the creature falls back to the
+  focused window (`follow_focus`). Seeing the cursor over other apps' windows
+  would need either an input-stealing overlay or compositor support Sway lacks.
 - A dynamic render-scale governor in span: it always renders at `smax`. A later
   governor could lower the render scale and let the viewport upscale, trading
   quality for CPU on large unions.
