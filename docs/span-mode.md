@@ -39,9 +39,13 @@ fractional-scale panels and correct on rotated outputs.
   is intersected with that output's device sub-rect and committed as buffer
   damage. The first frame into each canvas is a full redraw.
 
-Two device canvases are double-buffered (mirroring the per-monitor renderer):
-each frame every output on show attaches its buffer of the current canvas, and a
-canvas is reused once those outputs have released theirs.
+There is one device canvas to begin with: each frame every output on show
+attaches its buffer of it, and it is drawn into again once those outputs have
+released theirs. A compositor that copies a buffer on commit releases it at
+once, and one canvas is all that is ever made; Sway's GPU renderers do this. A
+compositor that keeps a buffer until it is given another, as Sway's software
+renderer does, gets a second canvas the first time the one is still held, and
+the two then alternate.
 
 - **Pacing.** A frame is drawn once every output on show has sent the frame
   callback for the last one. Sway sends none to a surface it is not presenting
