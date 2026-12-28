@@ -24,8 +24,13 @@ detail = "auto"
 # covers a bar, or hides behind another wallpaper.
 layer = "auto"
 
+# Draw one scene across the union of every monitor, so a creature can swim the
+# whole desktop. Off by default: each monitor gets its own scene. With span on,
+# the single `scene` above is used and the [output.*] overrides below are ignored.
+# span = true
+
 # One scene per monitor, by connector or by "make model serial" as shown by
-# `swaymsg -t get_outputs`.
+# `swaymsg -t get_outputs`. Ignored while span = true.
 # [output."DP-1"]
 # scene = "shark"
 # [output."Dell Inc. DELL U2720Q ABC123"]

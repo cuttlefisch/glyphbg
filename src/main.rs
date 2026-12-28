@@ -6,6 +6,7 @@ mod mixer;
 mod power;
 mod render;
 mod scene;
+mod span;
 mod sway;
 
 use std::path::{Path, PathBuf};
@@ -102,6 +103,35 @@ enum Cmd {
         #[arg(long)]
         pointer: bool,
     },
+    /// Draw one scene across every monitor (started by the daemon)
+    #[command(hide = true)]
+    Span {
+        #[arg(long)]
+        scene: String,
+        #[arg(long, value_enum, default_value = "auto")]
+        layer: config::Layer,
+        #[arg(long)]
+        frozen: bool,
+        #[arg(long)]
+        pointer: bool,
+    },
+    /// Save the union canvas and each output's crop as PNGs; needs no Wayland
+    #[command(hide = true)]
+    SpanSnapshot {
+        scene: String,
+        /// Directory for union.png and one PNG per output
+        dir: PathBuf,
+        /// Layout as `name:x,y,w,h[,scale[,transform]]` entries, `;`-joined.
+        /// Omit to read the live Sway layout.
+        #[arg(long)]
+        layout: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        ticks: u32,
+        #[arg(long, default_value_t = 0.5)]
+        aim_x: f32,
+        #[arg(long, default_value_t = 0.5)]
+        aim_y: f32,
+    },
 }
 
 /// The reference configuration, pointing at this very binary.
@@ -169,6 +199,40 @@ fn main() -> Result<()> {
                 frozen,
                 pointer,
             });
+        }
+        Some(Cmd::Span {
+            scene,
+            layer,
+            frozen,
+            pointer,
+        }) => {
+            return span::run(
+                span::Options {
+                    scene,
+                    layer,
+                    frozen,
+                    pointer,
+                },
+                &sway_socket()?,
+            );
+        }
+        Some(Cmd::SpanSnapshot {
+            scene,
+            dir,
+            layout,
+            ticks,
+            aim_x,
+            aim_y,
+        }) => {
+            let geoms = match layout {
+                Some(spec) => span::parse_layout(&spec)?,
+                None => span::geoms(&sway::Ipc::connect(&sway_socket()?)?.outputs()?),
+            };
+            let written = span::snapshot(&scene, &geoms, ticks, (aim_x, aim_y), &dir)?;
+            for p in written {
+                println!("{}", p.display());
+            }
+            return Ok(());
         }
         Some(Cmd::Set { scene, output }) => Request::Set { scene, output },
         Some(Cmd::Next { output }) => Request::Next { output },

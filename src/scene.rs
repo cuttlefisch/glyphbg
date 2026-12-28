@@ -127,6 +127,17 @@ impl Scene {
     }
 }
 
+/// Save a pixel buffer (w*h XRGB8888) as a PNG.
+pub fn write_png(pixels: &mut [u32], w: i32, h: i32, path: &Path) -> Result<()> {
+    assert_eq!(pixels.len(), w as usize * h as usize, "buffer is not w*h");
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the buffer is w*h pixels and the path is NUL-terminated.
+    if unsafe { gb_write_png(pixels.as_mut_ptr(), w, h, c.as_ptr()) } != 0 {
+        bail!("could not write {}", path.display());
+    }
+    Ok(())
+}
+
 /// Render a scene off screen after `ticks` frames and save it as a PNG.
 pub fn snapshot(name: &str, w: i32, h: i32, ticks: u32, at: (f32, f32), path: &Path) -> Result<()> {
     if !(16..=16384).contains(&w) || !(16..=16384).contains(&h) {
