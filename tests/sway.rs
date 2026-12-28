@@ -368,9 +368,41 @@ fn span_moves_on_beside_a_covered_monitor() {
             && !s.is_moving()
     });
     eventually("the second monitor moves on", || s.moves(OTHER));
+    s.wait_status("span: castle (moving)");
     s.sway("kill");
     eventually("the first monitor moves again", || s.is_moving());
     assert!(s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_rests_with_every_monitor_covered() {
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    let fullscreen = |s: &Session| {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+    };
+    // A fullscreen window on each monitor, as on a laptop with one screen.
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a window covers the first monitor", || {
+        fullscreen(&s) && !s.is_moving()
+    });
+    s.wait_status("span: castle (moving)");
+    s.sway("focus output HEADLESS-2");
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a window covers the second monitor", || {
+        fullscreen(&s) && s.glyphbg(&["status"]).contains("span: castle (still)")
+    });
+    // Closed, not just taken out of fullscreen: tiled, it would still hide
+    // the monitor, and a hidden surface is rightly not drawn.
+    s.sway("kill");
+    s.wait_status("span: castle (moving)");
+    eventually("the second monitor moves again", || s.moves(OTHER));
 }
 
 #[test]

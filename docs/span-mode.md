@@ -54,10 +54,11 @@ canvas is reused once those outputs have released theirs.
 
 Reuses the daemon's existing machinery. The span renderer has the same
 Moving / Still / Nothing states as a per-monitor one, and `wanted()` is fed
-`layout.all_covered` as `covered` — so fullscreen freezes the scene only when a
-window covers *every* output. A window that is fullscreen on one output leaves
-the others moving (see Pacing above); with every output covered, nothing is
-drawn at all.
+`Layout::covers_all` of the span's outputs as `covered` — so fullscreen freezes
+the scene only when *every* output is hidden, by one window across them all or
+by a fullscreen window on each (a laptop's one screen, usually). A window that
+is fullscreen on one output of several leaves the others moving (see Pacing
+above).
 
 - **Power / pause / fullscreen.** `on_battery` (freeze/hide/run) and `pause`
   drive run/freeze or stop the renderer, exactly as for per-monitor renderers.

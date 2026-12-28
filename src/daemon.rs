@@ -339,11 +339,19 @@ impl Daemon {
         Ok(())
     }
 
+    /// In span mode fullscreen only counts when it hides every output: a window
+    /// that is fullscreen on one of several leaves the scene moving on the rest.
+    fn span_covered(&self) -> bool {
+        self.span.as_ref().is_some_and(|span| {
+            self.layout
+                .covers_all(span.outputs.iter().map(|o| o.name.as_str()))
+        })
+    }
+
     /// Bring every monitor to the state it should be in.
     fn apply(&mut self) {
         if self.span.is_some() {
-            // In span mode fullscreen only counts when it covers every output.
-            let covered = self.layout.all_covered;
+            let covered = self.span_covered();
             let show = wanted(&self.config, self.on_battery, self.paused, covered);
             let moving = show == Show::Moving;
             let span = self.span.as_mut().unwrap();
@@ -426,12 +434,8 @@ impl Daemon {
         if let Some(span) = self.span.as_mut() {
             span.renderer = None;
         }
-        let show = wanted(
-            &self.config,
-            self.on_battery,
-            self.paused,
-            self.layout.all_covered,
-        );
+        let covered = self.span_covered();
+        let show = wanted(&self.config, self.on_battery, self.paused, covered);
         if show != Show::Nothing {
             self.start_span(show == Show::Moving);
         }
@@ -802,7 +806,7 @@ mod tests {
 
     #[test]
     fn span_freezes_only_when_every_output_is_covered() {
-        // Span mode feeds `all_covered` as the `covered` flag: a window
+        // Span mode feeds `Layout::covers_all` as the `covered` flag: a window
         // fullscreen on one output among several must not freeze the scene.
         let c = Config::default();
         assert_eq!(wanted(&c, false, false, false), Show::Moving);
