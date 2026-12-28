@@ -40,9 +40,31 @@ layer = "auto"
 # render_scale = 1.0
 # battery_render_scale = 0.5
 
+# Draw scenes in a theme's colours instead of their own: "gruvbox",
+# "gruvbox-light", or one of yours from a [palettes.NAME] table below. Here for
+# every scene; under [scenes.NAME] for one, where "none" means its own colours.
+# palette = "gruvbox"
+
 # One scene per monitor, by connector or by "make model serial" as shown by
 # `swaymsg -t get_outputs`. Ignored while span = true.
 # [output."DP-1"]
 # scene = "shark"
 # [output."Dell Inc. DELL U2720Q ABC123"]
 # scene = "koi"
+
+# Settings for one scene.
+# [scenes.ink]
+# palette = "gruvbox"
+
+# A palette of your own: the theme's background and foreground, and its colour
+# for each hue. `orange` may be left out.
+# [palettes.mine]
+# bg = "#1d2021"
+# fg = "#ebdbb2"
+# red = "#fb4934"
+# orange = "#fe8019"
+# yellow = "#fabd2f"
+# green = "#b8bb26"
+# aqua = "#8ec07c"
+# blue = "#83a598"
+# purple = "#d3869b"

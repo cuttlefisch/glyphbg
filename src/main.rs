@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod daemon;
 mod mixer;
+mod palette;
 mod power;
 mod render;
 mod scene;
@@ -86,6 +87,10 @@ enum Cmd {
         /// Frames to run first
         #[arg(long, default_value_t = 60)]
         ticks: u32,
+        /// Draw it in this palette: one that comes with glyphbg, or one of
+        /// yours from the configuration file
+        #[arg(long)]
+        palette: Option<String>,
     },
     /// Draw one monitor (started by the daemon)
     #[command(hide = true)]
@@ -104,6 +109,9 @@ enum Cmd {
         pointer: bool,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
+        /// Nine colours, as `Palette::to_arg` writes them
+        #[arg(long, value_parser = palette::Palette::from_arg)]
+        palette: Option<palette::Palette>,
     },
     /// Draw one scene across every monitor (started by the daemon)
     #[command(hide = true)]
@@ -120,6 +128,8 @@ enum Cmd {
         scale: f32,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
+        #[arg(long, value_parser = palette::Palette::from_arg)]
+        palette: Option<palette::Palette>,
     },
     /// Save the union canvas and each output's crop as PNGs; needs no Wayland
     #[command(hide = true)]
@@ -186,8 +196,20 @@ fn main() -> Result<()> {
             width,
             height,
             ticks,
+            palette,
         }) => {
-            return scene::snapshot(&scene, width, height, ticks, (0.3, 0.6), &file);
+            let palette = match palette {
+                Some(name) => config::Config::load(cli.config.as_deref())?.palette(&name)?,
+                None => None,
+            };
+            return scene::snapshot(
+                &scene,
+                palette.as_ref(),
+                (width, height),
+                ticks,
+                (0.3, 0.6),
+                &file,
+            );
         }
         Some(Cmd::Render {
             output,
@@ -197,6 +219,7 @@ fn main() -> Result<()> {
             frozen,
             pointer,
             idle_fps,
+            palette,
         }) => {
             return render::run(render::Options {
                 output,
@@ -206,6 +229,7 @@ fn main() -> Result<()> {
                 frozen,
                 pointer,
                 idle: render::idle_gap(idle_fps),
+                palette,
             });
         }
         Some(Cmd::Span {
@@ -215,6 +239,7 @@ fn main() -> Result<()> {
             pointer,
             scale,
             idle_fps,
+            palette,
         }) => {
             return span::run(
                 span::Options {
@@ -224,6 +249,7 @@ fn main() -> Result<()> {
                     pointer,
                     scale,
                     idle: render::idle_gap(idle_fps),
+                    palette,
                 },
                 &sway_socket()?,
             );
