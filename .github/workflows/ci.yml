@@ -26,6 +26,12 @@ jobs:
       - run: cargo test --locked
       - name: End-to-end tests on headless Sway and PulseAudio
         run: cargo test --locked --test sway --test mixer -- --ignored
+      # Distro toolchains (Fedora, Debian) link with GNU ld, where the order of
+      # libraries matters. rustup links with lld here, which hides such mistakes.
+      - name: Link with GNU ld as well
+        run: cargo build --locked
+        env:
+          RUSTFLAGS: -C linker-features=-lld
   soak:
     runs-on: ubuntu-24.04
     steps:
