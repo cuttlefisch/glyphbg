@@ -140,6 +140,11 @@ what they are watching. These 17 never rest while plugged in: `castle` `shrine`
 `python` `scorpion` `crocodile` `eagle` `manta` `tiger`. Expect them to take
 roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that.
 
+A scaled monitor is drawn in its own pixels, not Sway's logical ones, so the
+glyphs stay sharp and it costs what an unscaled monitor of as many pixels does.
+`render_scale` (1.0 by default, down to 0.1) draws coarser and cheaper, and
+`battery_render_scale` does so on battery only, for `on_battery = "run"`.
+
 Once the focus and the mouse have been still for five seconds, every scene drops
 to 12 frames a second, which costs those 17 about half as much. Set `idle_fps`
 to change the rate, or to 0 to always draw at full speed.
@@ -151,7 +156,6 @@ under a fullscreen window, or on a monitor that is switched off.
 
 - Sway gives programs no way to read the mouse position over other windows, so
   there the creatures watch the focused window instead.
-- Scenes are drawn at logical resolution, so they look soft on scaled monitors.
 - Sway only. The layer choice was tested on Sway 1.9 and 1.11.
 
 ## Credits

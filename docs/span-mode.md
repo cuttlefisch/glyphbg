@@ -54,6 +54,14 @@ the two then alternate.
   sent nothing and no longer waited for. Its callback, when it comes, wakes it,
   and the next frame repaints all of it.
 
+### Outside span mode
+
+The per-monitor renderer draws in device pixels as well: its buffer is the
+monitor's logical size times the scale Sway asks for (`wp_fractional_scale_v1`,
+or the output's whole-number scale without it), shown through a `wp_viewport`
+at the logical size. `render_scale` and `battery_render_scale` apply there too,
+under the `detail` governor.
+
 ## Lifecycle
 
 Reuses the daemon's existing machinery. The span renderer has the same
@@ -117,5 +125,3 @@ above).
   coarser and lets the viewport upscale each output's crop, trading quality for
   CPU (useful on large unions or to run cheaply instead of freezing on battery).
   An automatic governor that adapts to frame time is still future work.
-- Backporting this device-pixel path to the per-monitor renderer (which would
-  fix its softness on scaled monitors).

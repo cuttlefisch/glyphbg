@@ -58,7 +58,7 @@ pub struct Config {
     /// Draw one scene across the union of every monitor, so a creature can swim
     /// the whole desktop. Off by default: each monitor gets its own scene.
     pub span: bool,
-    /// Span render resolution as a fraction of native device pixels: 1.0 is
+    /// Render resolution as a fraction of the monitor's own pixels: 1.0 is
     /// crisp, lower is coarser and cheaper (larger apparent glyphs).
     pub render_scale: f32,
     /// An optional `render_scale` override used while on battery.

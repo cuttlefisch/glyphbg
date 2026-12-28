@@ -107,6 +107,8 @@ struct Monitor {
     /// The renderer being replaced, kept until the new one has drawn.
     outgoing: Option<Renderer>,
     crashes: u32,
+    /// The render scale the live renderer was started with; a change restarts it.
+    scale: f32,
 }
 
 /// The one renderer that draws a single scene across every monitor.
@@ -332,6 +334,7 @@ impl Daemon {
                             renderer: None,
                             outgoing: None,
                             crashes: 0,
+                            scale: 1.0,
                         },
                     );
                 }
@@ -357,7 +360,7 @@ impl Daemon {
             let covered = self.span_covered();
             let show = wanted(&self.config, self.on_battery, self.paused, covered);
             let moving = show == Show::Moving;
-            let scale = self.span_scale();
+            let scale = self.render_scale();
             let span = self.span.as_mut().unwrap();
             let cur = span.scale;
             let mut spawn = false;
@@ -379,17 +382,22 @@ impl Daemon {
             return;
         }
         let names: Vec<String> = self.monitors.keys().cloned().collect();
+        let scale = self.render_scale();
         for name in names {
             let covered = self.layout.covers(&name);
             let show = wanted(&self.config, self.on_battery, self.paused, covered);
             let Some(m) = self.monitors.get_mut(&name) else {
                 continue;
             };
+            // A frozen picture stays as it is: it is not worth a new renderer.
+            let rescale = m.scale != scale && show == Show::Moving;
             match (show, &mut m.renderer) {
                 (Show::Nothing, _) => {
                     m.renderer = None;
                     m.outgoing = None;
                 }
+                // A render-scale change (going on battery, say) needs new buffers.
+                (_, Some(_)) if rescale && m.crashes < MAX_CRASHES => self.start(&name, show == Show::Moving),
                 (_, Some(r)) => r.set_moving(show == Show::Moving),
                 (_, None) if m.crashes < MAX_CRASHES => self.start(&name, show == Show::Moving),
                 _ => {}
@@ -400,13 +408,16 @@ impl Daemon {
     fn start(&mut self, name: &str, moving: bool) {
         self.next_id += 1;
         let id = self.next_id;
+        let scale = self.render_scale();
         let Some(m) = self.monitors.get_mut(name) else {
             return;
         };
-        match spawn(&self.config, self.layer, name, &m.scene, moving, id, &self.tx) {
+        let how = Start { moving, scale, id };
+        match spawn(&self.config, self.layer, name, &m.scene, how, &self.tx) {
             Ok(renderer) => {
                 // If the last swap never finished, its old renderer goes now.
                 m.outgoing = m.renderer.replace(renderer);
+                m.scale = scale;
                 self.aim(name);
             }
             Err(e) => {
@@ -416,17 +427,18 @@ impl Daemon {
         }
     }
 
-    /// The span render scale for the current power state.
-    fn span_scale(&self) -> f32 {
+    /// The render scale for the current power state.
+    fn render_scale(&self) -> f32 {
         self.config.render_scale_for(self.on_battery)
     }
 
     fn start_span(&mut self, moving: bool) {
         self.next_id += 1;
         let id = self.next_id;
-        let scale = self.span_scale();
+        let scale = self.render_scale();
         let scene = self.span.as_ref().unwrap().scene.clone();
-        match spawn_span(&self.config, self.layer, &scene, moving, scale, id, &self.tx) {
+        let how = Start { moving, scale, id };
+        match spawn_span(&self.config, self.layer, &scene, how, &self.tx) {
             Ok(renderer) => {
                 let span = self.span.as_mut().unwrap();
                 span.renderer = Some(renderer);
@@ -714,13 +726,13 @@ fn spawn(
     layer: Layer,
     output: &str,
     scene: &str,
-    moving: bool,
-    id: u64,
+    Start { moving, scale, id }: Start,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
     let mut command = this_program();
     command
         .arg("render")
+        .args(["--scale", &format!("{scale}")])
         .args(["--output", output, "--scene", scene])
         .args(["--detail", &detail_name(config.detail)])
         .args(["--layer", &layer_name(layer)]);
@@ -735,6 +747,14 @@ fn spawn(
         command.args(["--palette", &palette.to_arg()]);
     }
     spawn_renderer(command, moving, id, tx)
+}
+
+/// How a renderer is to be started.
+struct Start {
+    moving: bool,
+    /// Render resolution as a fraction of the monitor's own pixels.
+    scale: f32,
+    id: u64,
 }
 
 /// This same program, to run again as a renderer.
@@ -754,9 +774,7 @@ fn spawn_span(
     config: &Config,
     layer: Layer,
     scene: &str,
-    moving: bool,
-    scale: f32,
-    id: u64,
+    Start { moving, scale, id }: Start,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
     let mut command = this_program();
