@@ -706,6 +706,7 @@ fn spawn(
     if config.follow_pointer {
         command.arg("--pointer");
     }
+    command.args(["--idle-fps", &config.idle_fps.to_string()]);
     spawn_renderer(command, moving, id, tx)
 }
 
@@ -728,6 +729,7 @@ fn spawn_span(
     if config.follow_pointer {
         command.arg("--pointer");
     }
+    command.args(["--idle-fps", &config.idle_fps.to_string()]);
     spawn_renderer(command, moving, id, tx)
 }
 

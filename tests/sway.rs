@@ -166,9 +166,13 @@ impl Session {
     }
 
     fn is_moving(&self) -> bool {
-        let before = self.screen();
+        self.moves("0,0 1280x720")
+    }
+
+    fn moves(&self, area: &str) -> bool {
+        let before = self.shot(area);
         std::thread::sleep(Duration::from_millis(700));
-        before != self.screen()
+        before != self.shot(area)
     }
 
     fn plug(&self, online: bool) {
@@ -326,6 +330,57 @@ fn rests_under_fullscreen() {
     s.wait_status("HEADLESS-2: eye (moving)");
     s.sway("fullscreen disable");
     s.wait_status("HEADLESS-1: eye (moving)");
+}
+
+/// The second monitor, as a grim area.
+const OTHER: &str = "1280,0 800x600";
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_moves_on_every_monitor() {
+    let s = Session::start("scene = 'castle'\nspan = true"); // never rests by itself
+    s.wait_status("span: castle (moving)");
+    // Well past the first frames, which once were the only ones.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(s.is_moving(), "the first monitor stopped");
+    assert!(s.moves(OTHER), "the second monitor stopped");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_moves_on_beside_a_covered_monitor() {
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    eventually("both monitors move", || s.is_moving() && s.moves(OTHER));
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a fullscreen window covers the first monitor", || {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+            && !s.is_moving()
+    });
+    eventually("the second monitor moves on", || s.moves(OTHER));
+    s.sway("kill");
+    eventually("the first monitor moves again", || s.is_moving());
+    assert!(s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_takes_a_fractional_scale() {
+    let s = Session::start("scene = 'castle'\nspan = true");
+    // 1024 + 801 logical pixels at 1.25: a canvas that is not a whole number wide.
+    s.sway("output HEADLESS-2 resolution 801x600 position 1024 0");
+    s.sway("output HEADLESS-1 scale 1.25");
+    eventually("the scene settles on the new layout", || {
+        s.glyphbg(&["status"]).contains("span: castle (moving)") && s.moves("1024,0 801x600")
+    });
+    // A renderer that the compositor keeps ending is given up on.
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+    assert!(s.moves("1024,0 801x600"));
 }
 
 #[test]

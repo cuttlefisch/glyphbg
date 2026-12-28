@@ -53,6 +53,9 @@ pub struct Config {
     /// Draw one scene across the union of every monitor, so a creature can swim
     /// the whole desktop. Off by default: each monitor gets its own scene.
     pub span: bool,
+    /// Frames a second once nothing has moved the aim for a while; 0 never
+    /// slows down.
+    pub idle_fps: u32,
     /// Keyed by connector ("DP-1") or by "make model serial".
     pub output: BTreeMap<String, OutputConfig>,
 }
@@ -74,6 +77,7 @@ impl Default for Config {
             detail: Detail::default(),
             layer: Layer::default(),
             span: false,
+            idle_fps: 12,
             output: BTreeMap::new(),
         }
     }
@@ -85,6 +89,14 @@ impl Config {
         check_scene(&config.scene)?;
         for (name, output) in &config.output {
             check_scene(&output.scene).with_context(|| format!("output {name:?}"))?;
+        }
+        // The scenes take steps of at most a tenth of a second, so below ten
+        // frames a second they would run in slow motion.
+        if config.idle_fps != 0 && !(10..=60).contains(&config.idle_fps) {
+            bail!(
+                "idle_fps is {}; use 10 to 60, or 0 to never slow down",
+                config.idle_fps
+            );
         }
         if config.span && !config.output.is_empty() {
             eprintln!("glyphbg: [output.*] overrides are ignored while span = true");
@@ -151,6 +163,22 @@ mod tests {
         assert_eq!(c.scene_for("DP-1", "Dell U2720Q ABC"), "shark");
         assert_eq!(c.scene_for("DP-2", "Dell U2720Q ABC"), "koi");
         assert_eq!(c.scene_for("eDP-1", "BOE 1 2"), "eye");
+    }
+
+    #[test]
+    fn idle_rate_is_bounded() {
+        assert_eq!(Config::default().idle_fps, 12);
+        assert_eq!(
+            Config::parse("idle_fps = 0").unwrap().idle_fps,
+            0,
+            "0 turns it off"
+        );
+        // Ten a second is the scenes' longest step; slower would be slow motion.
+        assert_eq!(Config::parse("idle_fps = 10").unwrap().idle_fps, 10);
+        assert_eq!(Config::parse("idle_fps = 60").unwrap().idle_fps, 60);
+        for bad in ["idle_fps = 9", "idle_fps = 1", "idle_fps = 61", "idle_fps = -5"] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

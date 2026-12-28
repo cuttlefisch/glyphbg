@@ -31,6 +31,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::config::Layer;
+use crate::render::frame_gap;
 use crate::scene::{Scene, Slot, write_png};
 use crate::sway::{Ipc, Output, Rect};
 
@@ -39,6 +40,8 @@ pub struct Options {
     pub layer: Layer,
     pub frozen: bool,
     pub pointer: bool,
+    /// The time between frames once the aim has been still for a while.
+    pub idle: Option<Duration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -130,11 +133,13 @@ impl Union {
         })
     }
 
-    /// The whole canvas size, in device pixels.
+    /// The whole canvas size, in device pixels. Rounded up: rounded to the
+    /// nearest, an output at the far edge could reach past it by a fraction of
+    /// a pixel, and the compositor ends a client whose viewport does that.
     pub fn canvas(&self) -> (i32, i32) {
         (
-            (self.wl * self.smax).round() as i32,
-            (self.hl * self.smax).round() as i32,
+            (self.wl * self.smax).ceil() as i32,
+            (self.hl * self.smax).ceil() as i32,
         )
     }
 
@@ -147,6 +152,14 @@ impl Union {
             g.rect.width * self.smax,
             g.rect.height * self.smax,
         )
+    }
+
+    /// The exact sub-rectangle again, measured from the corner of `dev`, the
+    /// output's own buffer, and kept inside it.
+    pub fn source_in(&self, g: &OutputGeom, dev: (i32, i32, i32, i32)) -> (f64, f64, f64, f64) {
+        let (sx, sy, sw, sh) = self.source(g);
+        let (x, y) = ((sx - f64::from(dev.0)).max(0.0), (sy - f64::from(dev.1)).max(0.0));
+        (x, y, sw.min(f64::from(dev.2) - x), sh.min(f64::from(dev.3) - y))
     }
 
     /// The same sub-rectangle snapped to whole device pixels and clamped to the
@@ -198,22 +211,39 @@ fn check_canvas((w, h): (i32, i32)) -> Result<()> {
 // The renderer.
 // ---------------------------------------------------------------------------
 
+/// How long an output may leave a frame callback unanswered before the others
+/// stop waiting for it. Sway sends none to a surface it is not showing: one
+/// under a fullscreen window, or on a monitor that is switched off. Longer
+/// than a frame on any real monitor, short enough not to be seen as a pause.
+const ASLEEP_AFTER: Duration = Duration::from_millis(250);
+
 /// One device-resolution shared-memory canvas the engine renders into.
 struct Canvas {
     // Dropped before the mapping it points into; see Drop.
     slot: Option<Slot>,
     pixels: *mut u32,
     bytes: usize,
-    buffer: wl_buffer::WlBuffer,
-    /// Surfaces still showing this canvas (released by the compositor on swap).
-    pending: u32,
+    /// One buffer per output, each a window onto that output's part of the
+    /// pixels. A buffer attached to several surfaces has no defined release.
+    buffers: Vec<wl_buffer::WlBuffer>,
+    /// The outputs whose buffer the compositor has not released yet.
+    held: Vec<bool>,
     /// Has had a full frame since the last rebuild, so its pixels are coherent.
     primed: bool,
 }
 
 impl Canvas {
-    fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, index: usize, w: i32, h: i32) -> Result<Self> {
-        let bytes = w as usize * h as usize * 4;
+    /// `parts` are the outputs' sub-rectangles of the `w`x`h` canvas.
+    fn new(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<State>,
+        index: usize,
+        (w, h): (i32, i32),
+        parts: &[(i32, i32, i32, i32)],
+    ) -> Result<Self> {
+        // A row to spare: a buffer is `stride * height` bytes from its offset,
+        // so one that starts part-way along a row runs past the last one.
+        let bytes = w as usize * (h as usize + 1) * 4;
         let fd: OwnedFd = memfd_create("glyphbg-span", MemfdFlags::CLOEXEC)?;
         ftruncate(&fd, bytes as u64)?;
         // SAFETY: a fresh mapping of a file we just sized; nothing else uses it.
@@ -229,25 +259,43 @@ impl Canvas {
         }
         .cast::<u32>();
         let pool = shm.create_pool(fd.as_fd(), bytes as i32, qh, ());
-        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, index);
+        let buffers = parts
+            .iter()
+            .enumerate()
+            .map(|(out, &(x, y, pw, ph))| {
+                let offset = (y * w + x) * 4;
+                pool.create_buffer(offset, pw, ph, w * 4, wl_shm::Format::Xrgb8888, qh, (index, out))
+            })
+            .collect();
         pool.destroy();
-        // SAFETY: the mapping holds w*h pixels and outlives the slot (see Drop).
+        // SAFETY: the mapping holds at least w*h pixels and outlives the slot (see Drop).
         let slot = unsafe { Slot::new(pixels, w, h)? };
         Ok(Self {
             slot: Some(slot),
             pixels,
             bytes,
-            buffer,
-            pending: 0,
+            buffers,
+            held: vec![false; parts.len()],
             primed: false,
         })
+    }
+
+    /// Nothing the compositor is showing still reads these pixels.
+    fn free(&self, outs: &[Out]) -> bool {
+        !self
+            .held
+            .iter()
+            .zip(outs)
+            .any(|(&held, o)| o.ready() && o.pulse.pins(held))
     }
 }
 
 impl Drop for Canvas {
     fn drop(&mut self) {
         self.slot = None;
-        self.buffer.destroy();
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
         // SAFETY: mapped in Canvas::new, and the slot that used it is gone.
         let _ = unsafe { munmap(self.pixels.cast(), self.bytes) };
     }
@@ -262,12 +310,71 @@ struct Out {
     dev: (i32, i32, i32, i32),
     size: Option<(i32, i32)>,
     closed: bool,
+    pulse: Pulse,
 }
 
 impl Out {
     fn ready(&self) -> bool {
         !self.closed && self.size.is_some()
     }
+
+    /// Ready, and the compositor is presenting it.
+    fn showing(&self) -> bool {
+        self.ready() && !self.pulse.asleep
+    }
+}
+
+/// What one output's frame callbacks say about it.
+#[derive(Debug, Default, PartialEq)]
+struct Pulse {
+    /// When the frame callback that is still outstanding was asked for.
+    asked: Option<Instant>,
+    /// It stopped answering, so it is hidden: it gets nothing until it answers.
+    asleep: bool,
+    /// It missed frames, so the next one must repaint all of it.
+    stale: bool,
+}
+
+impl Pulse {
+    /// A frame went out, asking for a callback.
+    fn sent(&mut self, at: Instant) {
+        self.asked = Some(at);
+        self.stale = false;
+    }
+
+    /// Whether a buffer this output has not released keeps its canvas from
+    /// being drawn into. Not while the output is hidden, nor once it is back
+    /// and owed a whole picture: what it shows then is out of date either way,
+    /// and a compositor that keeps the buffer until it gets another would
+    /// otherwise hold that canvas for good.
+    fn pins(&self, held: bool) -> bool {
+        held && !self.asleep && !self.stale
+    }
+
+    /// The callback came.
+    fn answered(&mut self) {
+        self.asked = None;
+        if self.asleep {
+            // It is being shown again, with whatever it had when it left.
+            self.asleep = false;
+            self.stale = true;
+        }
+    }
+}
+
+/// Whether the next frame may be drawn, given the outputs that are ready: some
+/// output is awake, and none of those is still to answer for the last frame.
+/// Outputs that have not answered for `ASLEEP_AFTER` are put to sleep first, so
+/// a hidden one holds up the others only that long.
+fn gate(pulses: &mut [&mut Pulse], now: Instant) -> bool {
+    for p in pulses.iter_mut().filter(|p| !p.asleep) {
+        if p.asked
+            .is_some_and(|t| now.saturating_duration_since(t) >= ASLEEP_AFTER)
+        {
+            p.asleep = true;
+        }
+    }
+    pulses.iter().any(|p| !p.asleep) && !pulses.iter().any(|p| !p.asleep && p.asked.is_some())
 }
 
 #[derive(Default)]
@@ -295,8 +402,8 @@ struct State {
     awake: bool,
     /// Rebuild every surface's picture from scratch (first frame, resume).
     refresh: bool,
-    /// Frame callbacks still outstanding this tick.
-    awaited: u32,
+    /// When the aim last moved.
+    moved: Instant,
 }
 
 impl State {
@@ -310,8 +417,14 @@ impl State {
             let gx = o.geom.rect.x + x;
             let gy = o.geom.rect.y + y;
             self.pointer = Some(self.union.aim((gx, gy)));
-            self.awake = true;
+            self.stir();
         }
+    }
+
+    /// The aim moved: draw, and at full speed.
+    fn stir(&mut self) {
+        self.awake = true;
+        self.moved = Instant::now();
     }
 }
 
@@ -365,7 +478,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         mouse: None,
         awake: true,
         refresh: true,
-        awaited: 0,
+        moved: Instant::now(),
     };
     // Once for the globals, once for the output names.
     queue.roundtrip(&mut state)?;
@@ -388,8 +501,8 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         Layer::Auto | Layer::Background => zwlr_layer_shell_v1::Layer::Background,
     };
 
-    // One Background surface per output we can match to a Sway output, each a
-    // viewport onto this output's slice of the shared canvas.
+    // One Background surface per output we can match to a Sway output, each
+    // showing this output's slice of the shared canvas.
     let bound: Vec<(wl_output::WlOutput, String)> = state
         .globals
         .outputs
@@ -400,6 +513,10 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         let Some((wl_out, _)) = bound.iter().find(|(_, n)| *n == g.name) else {
             continue;
         };
+        let dev = union.device_rect(g, canvas_size);
+        if dev.2 < 1 || dev.3 < 1 {
+            continue;
+        }
         let index = state.outs.len();
         let surface = compositor.create_surface(&qh, ());
         let viewport = viewporter.get_viewport(&surface, &qh, ());
@@ -414,7 +531,6 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             nothing.destroy();
         }
         surface.commit();
-        let dev = union.device_rect(g, canvas_size);
         state.outs.push(Out {
             geom: g.clone(),
             surface,
@@ -422,16 +538,18 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             dev,
             size: None,
             closed: false,
+            pulse: Pulse::default(),
         });
     }
     if state.outs.is_empty() {
         bail!("could not match any Wayland output to a Sway output");
     }
 
+    let parts: Vec<_> = state.outs.iter().map(|o| o.dev).collect();
     for i in 0..2 {
         state
             .canvases
-            .push(Canvas::new(&shm, &qh, i, canvas_size.0, canvas_size.1)?);
+            .push(Canvas::new(&shm, &qh, i, canvas_size, &parts)?);
     }
 
     let stdin = std::io::stdin();
@@ -440,7 +558,8 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     let mut frozen = options.frozen;
     let mut drawn = false;
     let mut redraw = false;
-    let mut next = Instant::now();
+    // When the last frame was started.
+    let mut last: Option<Instant> = None;
     let mut closed = false;
 
     while !closed {
@@ -458,46 +577,53 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             state.awake = true;
         }
 
-        let due = state.awaited == 0
-            && state.outs.iter().any(Out::ready)
-            && (!drawn || redraw || (!frozen && state.awake && Instant::now() >= next));
-        if due && let Some(ci) = state.canvases.iter().position(|c| c.pending == 0) {
+        // Worked out afresh each time round, so a move ends an idle wait early.
+        let gap = frame_gap(scene.pace(), state.moved.elapsed(), options.idle);
+        let next = last.map_or_else(Instant::now, |t| t + gap);
+        let mut ready: Vec<&mut Pulse> = state
+            .outs
+            .iter_mut()
+            .filter(|o| o.ready())
+            .map(|o| &mut o.pulse)
+            .collect();
+        let open = gate(&mut ready, Instant::now());
+        // An output that has just come back shows a picture from before it left.
+        let catch_up = state.outs.iter().any(|o| o.showing() && o.pulse.stale);
+        let due =
+            open && (!drawn || redraw || catch_up || (!frozen && state.awake && Instant::now() >= next));
+        let free = state.canvases.iter().position(|c| c.free(&state.outs));
+        if due && let Some(ci) = free {
             let started = Instant::now();
             let (x, y) = state.target();
-            state.awake = scene.aim(x, y);
-            let force = !drawn || redraw || !state.canvases[ci].primed;
-            if state.awake || force {
-                let bounds = {
-                    let slot = state.canvases[ci]
-                        .slot
-                        .as_mut()
-                        .context("canvas without a slot")?;
-                    scene.render(slot)
-                };
+            let awake = scene.aim(x, y);
+            state.awake = awake;
+            let State { outs, canvases, .. } = &mut state;
+            let canvas = &mut canvases[ci];
+            let whole = !drawn || redraw || !canvas.primed;
+            if awake || whole || catch_up {
+                let bounds = scene.render(canvas.slot.as_mut().context("canvas without a slot")?);
                 let changed = (bounds.x, bounds.y, bounds.w, bounds.h);
-                let buffer = state.canvases[ci].buffer.clone();
-                let mut committed = 0;
-                for o in state.outs.iter().filter(|o| o.ready()) {
-                    let region = if force {
-                        Some(o.dev)
+                for (oi, o) in outs.iter_mut().enumerate().filter(|(_, o)| o.showing()) {
+                    // In this output's own buffer, which starts at its corner.
+                    let region = if whole || o.pulse.stale {
+                        Some((0, 0, o.dev.2, o.dev.3))
                     } else if bounds.is_empty() {
                         None
                     } else {
-                        intersect(changed, o.dev)
+                        intersect(changed, o.dev).map(|(x, y, w, h)| (x - o.dev.0, y - o.dev.1, w, h))
                     };
-                    o.surface.attach(Some(&buffer), 0, 0);
+                    o.surface.attach(Some(&canvas.buffers[oi]), 0, 0);
                     if let Some((dx, dy, dw, dh)) = region {
                         o.surface.damage_buffer(dx, dy, dw, dh);
                     }
-                    o.surface.frame(&qh, ());
+                    o.surface.frame(&qh, oi);
                     o.surface.commit();
-                    committed += 1;
+                    canvas.held[oi] = true;
+                    o.pulse.sent(started);
                 }
-                state.canvases[ci].pending += committed;
-                state.canvases[ci].primed = true;
-                state.awaited += committed;
+                canvas.primed = true;
                 redraw = false;
-                next = started + scene.pace();
+                last = Some(started);
                 if !drawn {
                     drawn = true;
                     state.awake = true;
@@ -508,13 +634,29 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             }
         }
 
-        let animating = !frozen && state.awake && state.awaited == 0 && !state.canvases.is_empty();
-        let timeout = animating.then(|| {
+        // What to wake up for, besides events: an output running out of time to
+        // answer, and the next frame.
+        let now = Instant::now();
+        let mut wake: Option<Instant> = None;
+        let mut by = |t: Instant| wake = Some(wake.map_or(t, |w| w.min(t)));
+        let mut waiting = false;
+        for o in state.outs.iter().filter(|o| o.showing()) {
+            if let Some(t) = o.pulse.asked {
+                waiting = true;
+                by(t + ASLEEP_AFTER);
+            }
+        }
+        let showing = state.outs.iter().any(Out::showing);
+        let work = !drawn || redraw || (!frozen && state.awake);
+        if showing && !waiting && work {
             // Waiting for a buffer is ended by its release event instead.
-            let wait = match state.canvases.iter().any(|c| c.pending == 0) {
-                true => next.saturating_duration_since(Instant::now()),
-                false => Duration::from_secs(1),
-            };
+            match state.canvases.iter().any(|c| c.free(&state.outs)) {
+                true => by(last.map_or(now, |t| t + gap)),
+                false => by(now + Duration::from_secs(1)),
+            }
+        }
+        let timeout = wake.map(|t| {
+            let wait = t.saturating_duration_since(now);
             Timespec {
                 tv_sec: wait.as_secs() as _,
                 tv_nsec: wait.subsec_nanos() as _,
@@ -566,10 +708,18 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
                 let line: Vec<u8> = input.drain(..=end).collect();
                 match std::str::from_utf8(&line).ok().and_then(parse_order) {
                     Some(Order::Aim(x, y)) => {
+                        // The supervisor repeats the aim after every layout
+                        // event; only a new one counts as a move.
+                        if state.aim != Some((x, y)) {
+                            state.moved = Instant::now();
+                        }
                         state.aim = Some((x, y));
                         state.awake = true;
                     }
-                    Some(Order::Run) => frozen = false,
+                    Some(Order::Run) => {
+                        frozen = false;
+                        state.moved = Instant::now();
+                    }
                     Some(Order::Freeze) => frozen = true,
                     None => bail!("bad order: {:?}", String::from_utf8_lossy(&line)),
                 }
@@ -652,7 +802,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 mouse.release();
             }
             state.pointer = None;
-            state.awake = true;
+            state.stir();
         } else if state.mouse.is_none() {
             state.mouse = Some(seat.get_pointer(qh, ()));
         }
@@ -693,7 +843,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::Leave { .. } => {
                 state.pointer = None;
                 state.on = None;
-                state.awake = true;
+                state.stir();
             }
             _ => {}
         }
@@ -720,7 +870,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for State {
                     return;
                 };
                 let size = (width.max(1) as i32, height.max(1) as i32);
-                let (sx, sy, sw, sh) = state.union.source(&o.geom);
+                let (sx, sy, sw, sh) = state.union.source_in(&o.geom, o.dev);
                 o.viewport.set_source(sx, sy, sw, sh);
                 o.viewport.set_destination(size.0, size.1);
                 o.size = Some(size);
@@ -738,34 +888,37 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for State {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+impl Dispatch<wl_buffer::WlBuffer, (usize, usize)> for State {
     fn event(
         state: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        &index: &usize,
+        &(canvas, out): &(usize, usize),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event
-            && let Some(c) = state.canvases.get_mut(index)
-            && c.buffer == *buffer
+            && let Some(c) = state.canvases.get_mut(canvas)
+            && c.buffers.get(out) == Some(buffer)
         {
-            c.pending = c.pending.saturating_sub(1);
+            c.held[out] = false;
         }
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for State {
+/// A frame callback, carrying the index of the output that answered.
+impl Dispatch<wl_callback::WlCallback, usize> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        _: &(),
+        &index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.awaited = state.awaited.saturating_sub(1);
+        if let Some(o) = state.outs.get_mut(index) {
+            o.pulse.answered();
+        }
     }
 }
 
@@ -958,6 +1111,103 @@ mod tests {
         assert_eq!(u.source(&g[0]), (0.0, 0.0, 2000.0, 2000.0));
         assert_eq!(u.source(&g[1]), (2000.0, 0.0, 2000.0, 2000.0));
         assert_eq!(u.device_rect(&g[1], u.canvas()), (2000, 0, 2000, 2000));
+    }
+
+    #[test]
+    fn every_output_fits_inside_the_canvas() {
+        // 1825 logical pixels at 1.25 are 2281.25 device pixels: rounded to the
+        // nearest, the canvas was a quarter pixel short of the second output.
+        let g = [
+            geom("A", 0.0, 0.0, 1024.0, 576.0, 1.25),
+            geom("B", 1024.0, 0.0, 801.0, 600.0, 1.0),
+        ];
+        let u = Union::of(&g).unwrap();
+        let canvas = u.canvas();
+        assert_eq!(canvas, (2282, 750));
+        for o in &g {
+            let (sx, sy, sw, sh) = u.source(o);
+            assert!(
+                sx + sw <= f64::from(canvas.0) && sy + sh <= f64::from(canvas.1),
+                "{}",
+                o.name
+            );
+            // And inside the output's own buffer, measured from its corner.
+            let dev = u.device_rect(o, canvas);
+            let (x, y, w, h) = u.source_in(o, dev);
+            assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0, "{}", o.name);
+            assert!(
+                x + w <= f64::from(dev.2) && y + h <= f64::from(dev.3),
+                "{}",
+                o.name
+            );
+        }
+        assert_eq!(
+            u.source_in(&g[1], u.device_rect(&g[1], canvas)),
+            (0.0, 0.0, 1001.25, 750.0)
+        );
+    }
+
+    #[test]
+    fn a_hidden_output_holds_the_others_up_only_briefly() {
+        let start = Instant::now();
+        let (mut a, mut b) = (Pulse::default(), Pulse::default());
+        assert!(!gate(&mut [], start), "nothing to draw for");
+        assert!(gate(&mut [&mut a, &mut b], start));
+
+        // A frame goes out to both; only one answers.
+        a.sent(start);
+        b.sent(start);
+        assert!(!gate(&mut [&mut a, &mut b], start));
+        a.answered();
+        let soon = start + ASLEEP_AFTER - Duration::from_millis(1);
+        assert!(!gate(&mut [&mut a, &mut b], soon), "the other may just be slow");
+        assert!(gate(&mut [&mut a, &mut b], start + ASLEEP_AFTER));
+        assert!(b.asleep && !a.asleep);
+
+        // The sleeper is left alone, and no longer counted.
+        a.sent(start + ASLEEP_AFTER);
+        a.answered();
+        assert!(gate(&mut [&mut a, &mut b], start + ASLEEP_AFTER * 9));
+
+        // Its answer, when it comes, wakes it owing a whole picture.
+        b.answered();
+        let woken = Pulse {
+            asked: None,
+            asleep: false,
+            stale: true,
+        };
+        assert_eq!(b, woken);
+        b.sent(start + ASLEEP_AFTER * 9);
+        assert!(!b.stale);
+    }
+
+    #[test]
+    fn an_output_that_was_hidden_does_not_keep_its_old_canvas() {
+        let start = Instant::now();
+        let mut p = Pulse::default();
+        assert!(!p.pins(false));
+        p.sent(start);
+        assert!(p.pins(true), "a buffer on show must not be drawn over");
+        gate(&mut [&mut p], start + ASLEEP_AFTER);
+        assert!(p.asleep && !p.pins(true), "hidden");
+        p.answered();
+        assert!(
+            !p.pins(true),
+            "back, but showing an old picture until the next frame"
+        );
+        p.sent(start + ASLEEP_AFTER);
+        assert!(p.pins(true), "showing the new frame");
+    }
+
+    #[test]
+    fn with_every_output_hidden_nothing_is_drawn() {
+        let start = Instant::now();
+        let mut only = Pulse::default();
+        only.sent(start);
+        assert!(!gate(&mut [&mut only], start + ASLEEP_AFTER));
+        assert!(only.asleep);
+        only.answered();
+        assert!(gate(&mut [&mut only], start + ASLEEP_AFTER));
     }
 
     #[test]
