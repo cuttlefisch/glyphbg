@@ -107,8 +107,11 @@ above).
   exposes no cursor coordinates. Over a window the creature falls back to the
   focused window (`follow_focus`). Seeing the cursor over other apps' windows
   would need either an input-stealing overlay or compositor support Sway lacks.
-- A dynamic render-scale governor in span: it always renders at `smax`. A later
-  governor could lower the render scale and let the viewport upscale, trading
-  quality for CPU on large unions.
+- A *dynamic* render-scale governor in span. The scale is a fixed setting
+  (`render_scale`, default 1.0 = native `smax`), with an optional
+  `battery_render_scale` override; a lower value renders the whole canvas
+  coarser and lets the viewport upscale each output's crop, trading quality for
+  CPU (useful on large unions or to run cheaply instead of freezing on battery).
+  An automatic governor that adapts to frame time is still future work.
 - Backporting this device-pixel path to the per-monitor renderer (which would
   fix its softness on scaled monitors).

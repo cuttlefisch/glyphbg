@@ -116,6 +116,8 @@ enum Cmd {
         frozen: bool,
         #[arg(long)]
         pointer: bool,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
     },
@@ -211,6 +213,7 @@ fn main() -> Result<()> {
             layer,
             frozen,
             pointer,
+            scale,
             idle_fps,
         }) => {
             return span::run(
@@ -219,6 +222,7 @@ fn main() -> Result<()> {
                     layer,
                     frozen,
                     pointer,
+                    scale,
                     idle: render::idle_gap(idle_fps),
                 },
                 &sway_socket()?,

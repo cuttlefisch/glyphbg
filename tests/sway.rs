@@ -423,6 +423,17 @@ fn span_takes_a_fractional_scale() {
 
 #[test]
 #[ignore = "needs Sway"]
+fn span_takes_a_render_scale_that_leaves_a_fraction() {
+    // 2080 logical pixels at 0.37 are 769.6: the canvas is not a whole number wide.
+    let s = Session::start("scene = 'castle'\nspan = true\nrender_scale = 0.37");
+    // A renderer that the compositor keeps ending is given up on.
+    std::thread::sleep(Duration::from_secs(2));
+    s.wait_status("span: castle (moving)");
+    assert!(s.is_moving() && s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
 fn outlives_its_own_upgrade() {
     let home = tempfile::tempdir().unwrap();
     let binary = home.path().join("glyphbg");

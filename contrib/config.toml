@@ -34,6 +34,12 @@ layer = "auto"
 # the single `scene` above is used and the [output.*] overrides below are ignored.
 # span = true
 
+# Span render resolution, as a fraction of native device pixels: 1.0 is crisp,
+# lower is coarser and cheaper to draw (larger apparent glyphs). Optionally drop
+# to a cheaper value while on battery (only matters with on_battery = "run").
+# render_scale = 1.0
+# battery_render_scale = 0.5
+
 # One scene per monitor, by connector or by "make model serial" as shown by
 # `swaymsg -t get_outputs`. Ignored while span = true.
 # [output."DP-1"]

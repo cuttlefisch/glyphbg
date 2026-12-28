@@ -118,6 +118,8 @@ struct Span {
     crashes: u32,
     /// The output geometry the live renderer was built for; a change rebuilds it.
     outputs: Vec<OutputGeom>,
+    /// The render scale the live renderer was built for; a change rebuilds it.
+    scale: f32,
 }
 
 struct Daemon {
@@ -184,6 +186,7 @@ pub fn run(config_path: Option<PathBuf>, sway_socket: &Path) -> Result<()> {
         renderer: None,
         crashes: 0,
         outputs: Vec::new(),
+        scale: 1.0,
     });
     let mut daemon = Daemon {
         layout: sway.layout()?,
@@ -354,11 +357,18 @@ impl Daemon {
             let covered = self.span_covered();
             let show = wanted(&self.config, self.on_battery, self.paused, covered);
             let moving = show == Show::Moving;
+            let scale = self.span_scale();
             let span = self.span.as_mut().unwrap();
+            let cur = span.scale;
             let mut spawn = false;
             match show {
                 Show::Nothing => span.renderer = None,
                 _ => match span.renderer.as_mut() {
+                    // A render-scale change (e.g. going on battery) rebuilds the canvas.
+                    Some(_) if cur != scale => {
+                        span.renderer = None;
+                        spawn = span.crashes < MAX_CRASHES;
+                    }
                     Some(r) => r.set_moving(moving),
                     None => spawn = span.crashes < MAX_CRASHES,
                 },
@@ -406,13 +416,21 @@ impl Daemon {
         }
     }
 
+    /// The span render scale for the current power state.
+    fn span_scale(&self) -> f32 {
+        self.config.render_scale_for(self.on_battery)
+    }
+
     fn start_span(&mut self, moving: bool) {
         self.next_id += 1;
         let id = self.next_id;
+        let scale = self.span_scale();
         let scene = self.span.as_ref().unwrap().scene.clone();
-        match spawn_span(&self.config, self.layer, &scene, moving, id, &self.tx) {
+        match spawn_span(&self.config, self.layer, &scene, moving, scale, id, &self.tx) {
             Ok(renderer) => {
-                self.span.as_mut().unwrap().renderer = Some(renderer);
+                let span = self.span.as_mut().unwrap();
+                span.renderer = Some(renderer);
+                span.scale = scale;
                 self.aim_span();
             }
             Err(e) => {
@@ -552,6 +570,7 @@ impl Daemon {
                 renderer: None,
                 crashes: 0,
                 outputs: Vec::new(),
+                scale: 1.0,
             });
             return self.sync_outputs();
         }
@@ -733,6 +752,7 @@ fn spawn_span(
     layer: Layer,
     scene: &str,
     moving: bool,
+    scale: f32,
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
@@ -740,7 +760,8 @@ fn spawn_span(
     command
         .arg("span")
         .args(["--scene", scene])
-        .args(["--layer", &layer_name(layer)]);
+        .args(["--layer", &layer_name(layer)])
+        .args(["--scale", &format!("{scale}")]);
     if !moving {
         command.arg("--frozen");
     }
