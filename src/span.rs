@@ -329,6 +329,21 @@ impl Out {
     }
 }
 
+/// The most canvases a renderer keeps: the one on show and one to draw into.
+const CANVASES: usize = 2;
+
+/// Whether to make another canvas for the frame that is due: none is free, and
+/// there is room for one.
+///
+/// A compositor that copies a buffer when it is committed gives it straight
+/// back, so the one canvas is free again by the next frame and the second,
+/// which is the whole desktop in memory again, is never made. Sway's GPU
+/// renderers do that. Its software renderer keeps a buffer until it is given
+/// another, and so needs the second to draw into.
+fn wants_another(free: Option<usize>, canvases: usize) -> bool {
+    free.is_none() && canvases < CANVASES
+}
+
 /// What one output's frame callbacks say about it.
 #[derive(Debug, Default, PartialEq)]
 struct Pulse {
@@ -555,12 +570,11 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         bail!("could not match any Wayland output to a Sway output");
     }
 
+    // One canvas to begin with; a second only for a compositor that needs it.
     let parts: Vec<_> = state.outs.iter().map(|o| o.dev).collect();
-    for i in 0..2 {
-        state
-            .canvases
-            .push(Canvas::new(&shm, &qh, i, canvas_size, &parts)?);
-    }
+    state
+        .canvases
+        .push(Canvas::new(&shm, &qh, 0, canvas_size, &parts)?);
 
     let stdin = std::io::stdin();
     rustix::io::ioctl_fionbio(&stdin, true)?;
@@ -601,7 +615,14 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         let catch_up = state.outs.iter().any(|o| o.showing() && o.pulse.stale);
         let due =
             open && (!drawn || redraw || catch_up || (!frozen && state.awake && Instant::now() >= next));
-        let free = state.canvases.iter().position(|c| c.free(&state.outs));
+        let mut free = state.canvases.iter().position(|c| c.free(&state.outs));
+        if due && wants_another(free, state.canvases.len()) {
+            let index = state.canvases.len();
+            state
+                .canvases
+                .push(Canvas::new(&shm, &qh, index, canvas_size, &parts)?);
+            free = Some(index);
+        }
         if due && let Some(ci) = free {
             let started = Instant::now();
             let (x, y) = state.target();
@@ -1179,6 +1200,15 @@ mod tests {
             assert!(x + w <= f64::from(dev.2) && y + h <= f64::from(dev.3), "{scale}");
             assert!(dev.0 + dev.2 <= canvas.0 && dev.1 + dev.3 <= canvas.1, "{scale}");
         }
+    }
+
+    #[test]
+    fn a_second_canvas_is_made_only_when_the_first_is_kept() {
+        assert!(!wants_another(Some(0), 1), "the compositor gave the canvas back");
+        assert!(wants_another(None, 1), "the compositor still holds it");
+        assert!(!wants_another(None, CANVASES), "both are held: wait for one");
+        assert!(!wants_another(Some(1), CANVASES));
+        assert!(wants_another(None, 0));
     }
 
     #[test]
