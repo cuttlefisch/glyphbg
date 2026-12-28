@@ -11,7 +11,11 @@
 //!
 //! Like the per-monitor renderer it takes orders on stdin ("aim X Y", "run",
 //! "freeze"), exits when stdin closes, and prints "ready" once the first frame
-//! is on its way.
+//! is on its way. It also takes "detail auto|full|light", which the supervisor
+//! does not send yet: it sets the detail on the canvas there is.
+//!
+//! When frames take too long the governor has the whole canvas drawn coarser,
+//! and each output's viewport stretches its part back to the monitor.
 
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -30,9 +34,9 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_n
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::config::Layer;
+use crate::config::{Detail, Layer};
 use crate::palette::Palette;
-use crate::render::frame_gap;
+use crate::render::{Governor, cpu_time, frame_gap};
 use crate::scene::{Scene, Slot, write_png};
 use crate::sway::{Ipc, Output, Rect};
 
@@ -43,6 +47,8 @@ pub struct Options {
     pub pointer: bool,
     /// Render resolution as a fraction of native device pixels (0.1..=1.0).
     pub scale: f32,
+    /// Whether to draw coarser than that when frames take too long.
+    pub detail: Detail,
     /// The time between frames once the aim has been still for a while.
     pub idle: Option<Duration>,
     /// Draw in these colours instead of the scene's own.
@@ -199,6 +205,20 @@ pub fn intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i3
     let x1 = (a.0 + a.2).min(b.0 + b.2);
     let y1 = (a.1 + a.3).min(b.1 + b.3);
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The union to draw at when a pixel is drawn for `coarse` of the canvas's own:
+/// the governor's way of making a frame cheaper. A canvas that is small already
+/// is left as it is.
+pub fn coarsened(native: Union, coarse: f32) -> Union {
+    let (w, h) = native.canvas();
+    if w < 640 || h < 360 {
+        return native;
+    }
+    Union {
+        smax: native.smax / f64::from(coarse),
+        ..native
+    }
 }
 
 /// Reject a union canvas that is too small or too large to render.
@@ -453,6 +473,8 @@ enum Order {
     Aim(f32, f32),
     Run,
     Freeze,
+    /// Draw at this detail from now on, on the canvas there is.
+    Detail(Detail),
 }
 
 fn parse_order(line: &str) -> Option<Order> {
@@ -460,6 +482,7 @@ fn parse_order(line: &str) -> Option<Order> {
     let order = match words.next()? {
         "run" => Order::Run,
         "freeze" => Order::Freeze,
+        "detail" => Order::Detail(<Detail as clap::ValueEnum>::from_str(words.next()?, false).ok()?),
         "aim" => {
             let mut number = || words.next()?.parse::<f32>().ok().filter(|n| n.is_finite());
             Order::Aim(number()?, number()?)
@@ -467,6 +490,45 @@ fn parse_order(line: &str) -> Option<Order> {
         _ => return None,
     };
     words.next().is_none().then_some(order)
+}
+
+/// The canvas size and each output's part of it.
+type Plan = ((i32, i32), Vec<(i32, i32, i32, i32)>);
+
+/// Draw at another resolution from the next frame on: a new canvas of the new
+/// size, and each output's window and viewport moved to match. None, and
+/// nothing changed, if a canvas of that size would not do.
+fn rebuild(
+    state: &mut State,
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    union: Union,
+) -> Result<Option<Plan>> {
+    let canvas_size = union.canvas();
+    let parts: Vec<_> = state
+        .outs
+        .iter()
+        .map(|o| union.device_rect(&o.geom, canvas_size))
+        .collect();
+    if check_canvas(canvas_size).is_err() || parts.iter().any(|p| p.2 < 1 || p.3 < 1) {
+        return Ok(None);
+    }
+    // The viewport's new source waits, as the new buffer does, for the next
+    // commit: the two always arrive together, so the source is never outside
+    // the buffer it is applied to.
+    state.canvases.clear();
+    state.union = union;
+    for (o, &dev) in state.outs.iter_mut().zip(&parts) {
+        o.dev = dev;
+        if o.size.is_some() {
+            let (sx, sy, sw, sh) = union.source_in(&o.geom, dev);
+            o.viewport.set_source(sx, sy, sw, sh);
+        }
+    }
+    state.canvases.push(Canvas::new(shm, qh, 0, canvas_size, &parts)?);
+    // Every output gets the whole of the new picture.
+    state.refresh = true;
+    Ok(Some((canvas_size, parts)))
 }
 
 pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
@@ -481,7 +543,12 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     // each output's crop back to its logical size, so the picture stays full
     // screen, just cheaper and chunkier.
     union.smax *= f64::from(options.scale.clamp(0.1, 1.0));
-    let canvas_size = union.canvas();
+    // That is the finest it gets. The governor draws coarser when frames take
+    // too long, and back up to this when there is time to spare.
+    let native = union;
+    let mut governor = Governor::new(options.detail);
+    let union = coarsened(native, governor.coarse());
+    let mut canvas_size = union.canvas();
     check_canvas(canvas_size)?;
 
     let mut scene = Scene::open(&options.scene)?;
@@ -571,7 +638,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     }
 
     // One canvas to begin with; a second only for a compositor that needs it.
-    let parts: Vec<_> = state.outs.iter().map(|o| o.dev).collect();
+    let mut parts: Vec<_> = state.outs.iter().map(|o| o.dev).collect();
     state
         .canvases
         .push(Canvas::new(&shm, &qh, 0, canvas_size, &parts)?);
@@ -585,11 +652,23 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     // When the last frame was started.
     let mut last: Option<Instant> = None;
     let mut closed = false;
+    // The governor, or an order, wants another resolution.
+    let mut relevel = false;
 
     while !closed {
         queue.dispatch_pending(&mut state)?;
         if !state.outs.is_empty() && state.outs.iter().all(|o| o.closed) {
             break;
+        }
+
+        if relevel {
+            relevel = false;
+            let wanted = coarsened(native, governor.coarse());
+            if wanted != state.union
+                && let Some((size, windows)) = rebuild(&mut state, &shm, &qh, wanted)?
+            {
+                (canvas_size, parts) = (size, windows);
+            }
         }
 
         if state.refresh {
@@ -625,6 +704,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
         }
         if due && let Some(ci) = free {
             let started = Instant::now();
+            let cpu = cpu_time();
             let (x, y) = state.target();
             let awake = scene.aim(x, y);
             state.awake = awake;
@@ -655,6 +735,11 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
                 canvas.primed = true;
                 redraw = false;
                 last = Some(started);
+                // A whole picture costs more than a frame usually does, so it
+                // says nothing about what the frames cost.
+                if !whole && governor.weigh(cpu_time().saturating_sub(cpu), scene.pace()) {
+                    relevel = true;
+                }
                 if !drawn {
                     drawn = true;
                     state.awake = true;
@@ -752,6 +837,10 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
                         state.moved = Instant::now();
                     }
                     Some(Order::Freeze) => frozen = true,
+                    Some(Order::Detail(detail)) => {
+                        governor = Governor::new(detail);
+                        relevel = true;
+                    }
                     None => bail!("bad order: {:?}", String::from_utf8_lossy(&line)),
                 }
             }
@@ -1176,6 +1265,72 @@ mod tests {
             u.source_in(&g[1], u.device_rect(&g[1], canvas)),
             (0.0, 0.0, 1001.25, 750.0)
         );
+    }
+
+    #[test]
+    fn orders_set_the_detail() {
+        assert_eq!(parse_order("detail light"), Some(Order::Detail(Detail::Light)));
+        assert_eq!(parse_order("detail auto"), Some(Order::Detail(Detail::Auto)));
+        assert_eq!(parse_order("detail full"), Some(Order::Detail(Detail::Full)));
+        for bad in ["detail", "detail fine", "detail light now", "detail Light"] {
+            assert_eq!(parse_order(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_governor_coarsens_the_whole_canvas() {
+        let g = [
+            geom("A", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("B", 1920.0, 0.0, 2560.0, 1440.0, 1.0),
+        ];
+        let native = Union::of(&g).unwrap();
+        assert_eq!(coarsened(native, 1.0), native);
+        assert_eq!(coarsened(native, 2.0).canvas(), (2240, 720));
+        assert_eq!(coarsened(native, 3.0).canvas(), (1494, 480));
+        // The desktop is the same one: only its resolution changes.
+        let light = coarsened(native, 2.0);
+        assert_eq!(
+            (light.minx, light.miny, light.wl, light.hl),
+            (0.0, 0.0, 4480.0, 1440.0)
+        );
+        assert_eq!(light.aim((2240.0, 720.0)), native.aim((2240.0, 720.0)));
+        // A canvas that is small already, by its render scale or its monitor,
+        // is not made smaller still.
+        let mut small = native;
+        small.smax = 0.1;
+        assert_eq!(coarsened(small, 3.0), small);
+        let little = Union::of(&[geom("C", 0.0, 0.0, 600.0, 400.0, 1.0)]).unwrap();
+        assert_eq!(coarsened(little, 2.0), little);
+    }
+
+    #[test]
+    fn every_level_keeps_each_output_inside_the_canvas() {
+        // Three monitors of unlike size and scale, at every level the governor
+        // has and a few render scales: what each viewport is given has to fit
+        // the output's own buffer, or the compositor ends the renderer.
+        let g = [
+            geom("A", 0.0, 0.0, 1707.0, 960.0, 1.5),
+            geom("B", 1707.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("C", 3627.0, 120.0, 1280.0, 800.0, 1.25),
+        ];
+        for coarse in crate::render::SCALES {
+            for scale in [0.37, 0.5, 0.93, 1.0] {
+                let mut native = Union::of(&g).unwrap();
+                native.smax *= scale;
+                let u = coarsened(native, coarse);
+                let canvas = u.canvas();
+                check_canvas(canvas).unwrap();
+                for o in &g {
+                    let at = format!("{} at {coarse} and {scale}", o.name);
+                    let dev = u.device_rect(o, canvas);
+                    let (x, y, w, h) = u.source_in(o, dev);
+                    assert!(dev.2 >= 1 && dev.3 >= 1, "{at}");
+                    assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0, "{at}");
+                    assert!(x + w <= f64::from(dev.2) && y + h <= f64::from(dev.3), "{at}");
+                    assert!(dev.0 + dev.2 <= canvas.0 && dev.1 + dev.3 <= canvas.1, "{at}");
+                }
+            }
+        }
     }
 
     #[test]

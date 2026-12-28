@@ -6,6 +6,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -249,9 +250,42 @@ impl Session {
     /// The size in bytes of each frame an output's renderer holds, as mapped:
     /// four bytes a pixel, to the next whole page. See `frame`.
     fn frames(&self, output: &str) -> Vec<usize> {
+        self.frames_of(&format!("--output {output} "))
+    }
+
+    /// Stop the wallpaper and run a span renderer of `castle` in its place, at
+    /// full detail, with its orders in the test's hand.
+    fn span_by_hand(&mut self) -> std::process::ChildStdin {
+        self.glyphbg(&["quit"]);
+        eventually("the wallpaper is gone", || {
+            self.renderers().is_empty() && self.pixel(10, 10) == SWAYBG
+        });
+        let mut renderer = self
+            .command(env!("CARGO_BIN_EXE_glyphbg"))
+            .args(["span", "--scene", "castle", "--detail", "full"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let orders = renderer.stdin.take().unwrap();
+        self.children.push(renderer);
+        orders
+    }
+
+    /// The span renderer has canvases, and each is of this size.
+    fn canvases_are(&self, size: usize) -> bool {
+        let made = self.canvases();
+        !made.is_empty() && made.iter().all(|c| *c == size)
+    }
+
+    /// The same for the span renderer's canvases. See `canvas`.
+    fn canvases(&self) -> Vec<usize> {
+        self.frames_of(" span ")
+    }
+
+    fn frames_of(&self, renderer: &str) -> Vec<usize> {
         let mut sizes = Vec::new();
         for (process, line) in self.renderer_processes() {
-            if !line.contains(&format!("--output {output} ")) {
+            if !line.contains(renderer) {
                 continue;
             }
             let maps = fs::read_to_string(process.join("maps")).unwrap_or_default();
@@ -279,6 +313,12 @@ impl Session {
 /// What `Session::frames` reports for a frame of this many pixels.
 fn frame(w: usize, h: usize) -> usize {
     (w * h * 4).next_multiple_of(4096)
+}
+
+/// What `Session::canvases` reports for a span canvas of this many pixels: it
+/// has a row to spare.
+fn canvas(w: usize, h: usize) -> usize {
+    (w * (h + 1) * 4).next_multiple_of(4096)
 }
 
 /// Headless Sway has no mouse, so plug in a virtual one.
@@ -597,6 +637,86 @@ fn span_covers_three_monitors_in_a_row() {
         s.is_moving() && s.moves(OTHER) && s.moves(THIRD)
     });
     s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_takes_the_detail_setting() {
+    // The two monitors are 2080x720 together; "light" draws half of that.
+    let s = Session::start("scene = 'castle'\nspan = true\ndetail = 'light'");
+    eventually("the canvas is half the desktop each way", || {
+        let made = s.canvases();
+        !made.is_empty() && made.iter().all(|c| *c == canvas(1040, 360))
+    });
+    eventually("both monitors move", || s.is_moving() && s.moves(OTHER));
+    assert_ne!(s.pixel(1275, 715), SWAYBG);
+    assert_ne!(s.pixel(1280 + 795, 595), SWAYBG);
+    s.wait_status("span: castle (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_changes_its_resolution_while_it_runs() {
+    // The governor does this when frames take too long. Here the renderer is
+    // run by hand and told to, so that it happens when the test says.
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    let mut orders = s.span_by_hand();
+    let mut tell = |order: &str| writeln!(orders, "{order}").unwrap();
+    let all = |size: usize| s.canvases_are(size);
+    let covered = || s.pixel(1275, 715) != SWAYBG && s.pixel(1280 + 795, 595) != SWAYBG;
+
+    eventually("it draws the whole desktop", || {
+        all(canvas(2080, 720)) && covered() && s.is_moving() && s.moves(OTHER)
+    });
+    for (detail, size) in [("light", canvas(1040, 360)), ("full", canvas(2080, 720))] {
+        tell(&format!("detail {detail}"));
+        eventually(&format!("it draws at {detail} detail, on both monitors"), || {
+            all(size) && covered() && s.is_moving() && s.moves(OTHER)
+        });
+    }
+    // Frozen, it still redraws for the new size: the same picture, coarser,
+    // which is another picture on the screen. Then it stays still.
+    tell("freeze");
+    eventually("it stops", || !s.is_moving() && !s.moves(OTHER));
+    let (first, other) = (s.shot("0,0 1280x720"), s.shot(OTHER));
+    tell("detail light");
+    eventually("frozen, it is redrawn smaller on both monitors", || {
+        all(canvas(1040, 360)) && covered() && s.shot("0,0 1280x720") != first && s.shot(OTHER) != other
+    });
+    eventually("and stays still", || !s.is_moving() && !s.moves(OTHER));
+    assert_eq!(s.renderers().len(), 1, "the renderer did not survive");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn span_changes_its_resolution_beside_a_covered_monitor() {
+    // A monitor under a fullscreen window is asleep: it is sent nothing. It
+    // has to come back to the canvas as it is by then.
+    let mut s = Session::start("scene = 'castle'\nspan = true");
+    let mut orders = s.span_by_hand();
+    eventually("it draws the whole desktop", || {
+        s.canvases_are(canvas(2080, 720)) && s.is_moving() && s.moves(OTHER)
+    });
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("a fullscreen window covers the first monitor", || {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+            && !s.is_moving()
+    });
+    writeln!(orders, "detail light").unwrap();
+    eventually("the second monitor moves on, drawn smaller", || {
+        s.canvases_are(canvas(1040, 360)) && s.moves(OTHER)
+    });
+    s.sway("kill");
+    eventually("the first monitor comes back, moving", || {
+        s.is_moving() && s.moves(OTHER) && s.pixel(1275, 715) != SWAYBG
+    });
+    assert!(s.canvases_are(canvas(1040, 360)));
+    assert_eq!(s.renderers().len(), 1, "the renderer did not survive");
 }
 
 #[test]
