@@ -2,12 +2,13 @@
 mod config;
 mod control;
 mod daemon;
+mod mixer;
 mod power;
 mod render;
 mod scene;
 mod sway;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -61,6 +62,16 @@ enum Cmd {
     Status,
     /// Stop the wallpaper
     Quit,
+    /// Open the volume mixer in this terminal
+    ///
+    /// When the output is not a terminal, prints the levels once.
+    Mixer {
+        /// The loudest level it will set, in percent
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..=150))]
+        max: i64,
+    },
+    /// Print a ready-made Sway configuration to include in yours
+    SwayConfig,
     /// Check the configuration file
     Check,
     /// Save a picture of a scene as a PNG; needs no Sway
@@ -93,6 +104,22 @@ enum Cmd {
     },
 }
 
+/// The reference configuration, pointing at this very binary.
+fn sway_config(binary: &Path) -> Result<String> {
+    const TEMPLATE: &str = include_str!("../contrib/sway/glyphbg.conf");
+    const DEFAULT: &str = "~/.cargo/bin/glyphbg\n";
+    let path = binary.to_str().context("the path to glyphbg is not UTF-8")?;
+    // This ends up in Sway variables and in a shell, which quote differently.
+    if !path.chars().all(|c| c.is_alphanumeric() || "/._-+".contains(c)) {
+        bail!("glyphbg is installed at {path:?}; move it to a path without spaces or symbols");
+    }
+    Ok(TEMPLATE.replacen(
+        &format!("set $glyphbg {DEFAULT}"),
+        &format!("set $glyphbg {path}\n"),
+        1,
+    ))
+}
+
 fn sway_socket() -> Result<PathBuf> {
     std::env::var_os("SWAYSOCK")
         .map(PathBuf::from)
@@ -110,6 +137,11 @@ fn main() -> Result<()> {
         Some(Cmd::Check) => {
             config::Config::load(cli.config.as_deref())?;
             println!("configuration is valid");
+            return Ok(());
+        }
+        Some(Cmd::Mixer { max }) => return mixer::run(max),
+        Some(Cmd::SwayConfig) => {
+            print!("{}", sway_config(&std::env::current_exe()?)?);
             return Ok(());
         }
         Some(Cmd::Snapshot {
@@ -154,4 +186,24 @@ fn main() -> Result<()> {
     }
     println!("{}", reply.text);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sway_config_names_the_binary() {
+        let text = sway_config(Path::new("/opt/bin/glyphbg")).unwrap();
+        assert!(text.contains("\nset $glyphbg /opt/bin/glyphbg\n"));
+        assert!(!text.contains("\nset $glyphbg ~"));
+        assert!(sway_config(Path::new("/opt/my bin/glyphbg")).is_err());
+        assert!(sway_config(Path::new("/opt/$(id)/glyphbg")).is_err());
+    }
+
+    #[test]
+    fn cli_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
 }

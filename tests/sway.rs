@@ -346,3 +346,41 @@ fn commands_change_the_scene_and_quit() {
     });
     eventually("nothing is left on screen", || s.pixel(10, 10) == SWAYBG);
 }
+
+#[test]
+#[ignore = "needs Sway"]
+fn the_ready_made_sway_config_works() {
+    let s = Session::start("scene = 'eye'");
+    let include = s.path("include.conf");
+    fs::write(&include, s.glyphbg(&["sway-config"])).unwrap();
+    let validate = |extra: &str| {
+        // On top of Sway's own default configuration, where clashes would show.
+        let config = s.path("full.conf");
+        let stock = fs::read_to_string("/etc/sway/config").unwrap();
+        fs::write(
+            &config,
+            format!("{stock}\n{extra}\ninclude {}\n", include.display()),
+        )
+        .unwrap();
+        let out = s
+            .command("sway")
+            .args(["--debug", "--validate", "--config"])
+            .arg(&config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        said.lines()
+            .filter(|l| l.contains("Overwriting binding"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(validate(""), [""; 0], "clashes with the default configuration");
+    assert_eq!(
+        validate("bindsym $mod+Shift+b exec true").len(),
+        1,
+        "a clash goes unnoticed"
+    );
+}

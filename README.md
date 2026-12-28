@@ -14,6 +14,7 @@ All 63 scenes are theirs, included unmodified. See [Credits](#credits).
 - Follows the focused window, and the mouse while it is over the wallpaper
 - On battery: freeze the picture, or hide it to show your normal wallpaper
 - Holds still under fullscreen windows
+- A volume mixer to match, for outputs, apps and microphones
 - Leaves bars, windows and `swaybg` alone, and survives `swaymsg reload`
 
 ## Install
@@ -34,12 +35,28 @@ That puts `glyphbg` in `~/.cargo/bin`. Try it from a terminal inside Sway:
 
     glyphbg
 
-Then start it with Sway, in `~/.config/sway/config`:
+## Add it to your Sway config
 
-    exec ~/.cargo/bin/glyphbg
+    glyphbg sway-config > ~/.config/sway/glyphbg.conf
 
-Use `exec`, not `exec_always`: it handles reloads itself. Keep your
-`output * bg` line; that image is what shows with `on_battery = "hide"`.
+Add this to `~/.config/sway/config`, below the `set $mod` line, then run
+`swaymsg reload`:
+
+    include ~/.config/sway/glyphbg.conf
+
+You get the wallpaper at login and two shortcuts, neither of them used by Sway's
+default config:
+
+| Keys | Does |
+| --- | --- |
+| `$mod+Shift+b` | Wallpaper controls: then `n`ext, `p`revious, `r`andom, `space` to pause, `m`ixer |
+| `$mod+Shift+m` | Open or close the mixer |
+
+The mixer opens in `foot`; the file has ready lines for Alacritty and kitty, and
+optional volume keys. Keep your own `output * bg` line; that image is what shows
+with `on_battery = "hide"`.
+
+To only start the wallpaper, use `exec_always ~/.cargo/bin/glyphbg` instead.
 
 ## Use
 
@@ -50,13 +67,29 @@ Use `exec`, not `exec_always`: it handles reloads itself. Keep your
     glyphbg toggle                  # pause or resume
     glyphbg status
 
-For example, in the Sway config:
-
-    bindsym $mod+Shift+b exec ~/.cargo/bin/glyphbg next
-
 Scenes set this way last until glyphbg stops. To keep one, copy
 [`contrib/config.toml`](contrib/config.toml) to `~/.config/glyphbg/config.toml`
 and edit it.
+
+## Mixer
+
+![The mixer in a floating window over the shark](docs/mixer.png)
+
+`glyphbg mixer` works in any terminal, with PipeWire or PulseAudio. It needs
+`pactl` (package `libpulse` on Arch, `pulseaudio-utils` elsewhere).
+
+| Keys | Does |
+| --- | --- |
+| Up, Down or `k`, `j` | Select |
+| Left, Right or `h`, `l` | 5% down or up; with Shift, 1% |
+| `1` to `9`, `0` | 10% to 90%, 100% |
+| `m` or space | Mute |
+| `d` or Enter | Make this the default device (marked `*`) |
+| `q` or Esc | Close |
+
+Or use the mouse: click or drag a bar, scroll over it, or click the number to
+mute. It stops at 100% unless you pass `--max 150`. Piped, it prints the levels
+once and exits.
 
 ## Processor use
 
@@ -83,6 +116,8 @@ licensed GPL-3.0-or-later. AsciiWm is a whole desktop drawn in characters on an
 infinite canvas; if you like these, [go and see it](https://euroysx.github.io/asciiwm/).
 The exact version is recorded in [`vendor/asciiwm`](vendor/asciiwm/README.md),
 beside upstream's notice.
+
+The mixer was inspired by AsciiWm's, but written for this project.
 
 glyphbg is a separate project and is not affiliated with AsciiWm. Please report
 glyphbg problems here, not there.
