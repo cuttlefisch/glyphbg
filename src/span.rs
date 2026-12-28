@@ -439,6 +439,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     let mut input = Vec::new();
     let mut frozen = options.frozen;
     let mut drawn = false;
+    let mut redraw = false;
     let mut next = Instant::now();
     let mut closed = false;
 
@@ -450,21 +451,21 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
 
         if state.refresh {
             state.refresh = false;
+            redraw = true;
             for c in &mut state.canvases {
                 c.primed = false;
             }
             state.awake = true;
         }
 
-        let want_full = state.canvases.iter().any(|c| !c.primed);
         let due = state.awaited == 0
             && state.outs.iter().any(Out::ready)
-            && (!drawn || want_full || (!frozen && state.awake && Instant::now() >= next));
+            && (!drawn || redraw || (!frozen && state.awake && Instant::now() >= next));
         if due && let Some(ci) = state.canvases.iter().position(|c| c.pending == 0) {
             let started = Instant::now();
             let (x, y) = state.target();
             state.awake = scene.aim(x, y);
-            let force = !drawn || !state.canvases[ci].primed;
+            let force = !drawn || redraw || !state.canvases[ci].primed;
             if state.awake || force {
                 let bounds = {
                     let slot = state.canvases[ci]
@@ -495,6 +496,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
                 state.canvases[ci].pending += committed;
                 state.canvases[ci].primed = true;
                 state.awaited += committed;
+                redraw = false;
                 next = started + scene.pace();
                 if !drawn {
                     drawn = true;
@@ -506,8 +508,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             }
         }
 
-        let animating =
-            !frozen && state.awake && state.awaited == 0 && !state.canvases.is_empty() && !want_full;
+        let animating = !frozen && state.awake && state.awaited == 0 && !state.canvases.is_empty();
         let timeout = animating.then(|| {
             // Waiting for a buffer is ended by its release event instead.
             let wait = match state.canvases.iter().any(|c| c.pending == 0) {
