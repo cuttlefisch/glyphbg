@@ -183,7 +183,12 @@ mod tests {
         assert_eq!(c.render_scale_for(false), 0.75);
         assert_eq!(c.render_scale_for(true), 0.5);
         // No battery override falls back to the normal scale.
-        assert_eq!(Config::parse("render_scale = 0.8").unwrap().render_scale_for(true), 0.8);
+        assert_eq!(
+            Config::parse("render_scale = 0.8")
+                .unwrap()
+                .render_scale_for(true),
+            0.8
+        );
         assert!(Config::parse("render_scale = 0").is_err());
         assert!(Config::parse("render_scale = 1.5").is_err());
         assert!(Config::parse("battery_render_scale = 2").is_err());
