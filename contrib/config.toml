@@ -1,0 +1,32 @@
+# ~/.config/glyphbg/config.toml
+# Everything here is optional; these are the defaults.
+
+# A name from `glyphbg list`, or "random".
+scene = "eye"
+
+# When the charger is unplugged:
+#   "freeze"  hold the current picture still
+#   "hide"    remove it, so the `output * bg` image from your Sway config shows
+#   "run"     carry on
+on_battery = "freeze"
+
+# Hold still on a monitor while a fullscreen window covers it.
+pause_when_fullscreen = true
+
+# Look at the focused window, and at the mouse while it is over the wallpaper.
+follow_focus = true
+follow_pointer = true
+
+# "auto" coarsens the picture if this machine can't keep up; or "full", "light".
+detail = "auto"
+
+# "auto" suits your Sway version. Try "background" or "bottom" if the wallpaper
+# covers a bar, or hides behind another wallpaper.
+layer = "auto"
+
+# One scene per monitor, by connector or by "make model serial" as shown by
+# `swaymsg -t get_outputs`.
+# [output."DP-1"]
+# scene = "shark"
+# [output."Dell Inc. DELL U2720Q ABC123"]
+# scene = "koi"

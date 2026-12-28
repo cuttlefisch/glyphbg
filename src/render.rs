@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One renderer process: one scene on one monitor.
+//!
+//! It takes orders as lines on stdin ("aim X Y", "run", "freeze") and exits when
+//! stdin closes, so it can't outlive the supervisor. It prints "ready" once the
+//! first frame is on its way. A scene at rest sleeps until something changes.
+
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+use rustix::time::{ClockId, clock_gettime};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+
+use crate::config::{Detail, Layer};
+use crate::scene::{Scene, Slot};
+
+pub struct Options {
+    pub output: String,
+    pub scene: String,
+    pub detail: Detail,
+    pub layer: Layer,
+    pub frozen: bool,
+    pub pointer: bool,
+}
+
+/// Picture coarseness: one drawn pixel per this many logical ones.
+const SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+const LIGHT: usize = 2;
+
+/// Coarsens the picture when drawing takes too much of the frame time, and
+/// refines it again once there has been plenty of room for a while.
+struct Governor {
+    fixed: Option<usize>,
+    level: usize,
+    cost: f32,
+    timed: u32,
+    easy: u32,
+}
+
+impl Governor {
+    fn new(detail: Detail) -> Self {
+        let fixed = match detail {
+            Detail::Auto => None,
+            Detail::Full => Some(0),
+            Detail::Light => Some(LIGHT),
+        };
+        Self {
+            fixed,
+            level: fixed.unwrap_or(0),
+            cost: 0.0,
+            timed: 0,
+            easy: 0,
+        }
+    }
+
+    /// Record one frame's CPU time. Returns whether the level changed.
+    fn weigh(&mut self, spent: Duration, budget: Duration) -> bool {
+        if self.fixed.is_some() {
+            return false;
+        }
+        let (spent, budget) = (spent.as_secs_f32(), budget.as_secs_f32());
+        self.timed += 1;
+        self.cost += (spent - self.cost) * (1.0 / self.timed as f32).max(0.08);
+        if self.timed < 6 {
+            return false;
+        }
+        let at = |level: usize| self.cost * (SCALES[self.level] / SCALES[level]).powi(2);
+        let last = SCALES.len() - 1;
+        let next = if self.cost > 0.6 * budget && self.level < last {
+            (self.level + 1..last)
+                .find(|&l| at(l) <= 0.4 * budget)
+                .unwrap_or(last)
+        } else if self.level > 0 && at(self.level - 1) < 0.25 * budget {
+            self.easy += 1;
+            if self.easy <= 600 {
+                return false;
+            }
+            self.level - 1
+        } else {
+            self.easy = 0;
+            return false;
+        };
+        (self.level, self.cost, self.timed, self.easy) = (next, 0.0, 0, 0);
+        true
+    }
+}
+
+/// A shared-memory frame.
+struct Frame {
+    // Dropped before the mapping it points into; see Drop.
+    slot: Option<Slot>,
+    pixels: *mut u32,
+    bytes: usize,
+    buffer: wl_buffer::WlBuffer,
+    busy: bool,
+}
+
+impl Frame {
+    fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, index: usize, w: i32, h: i32) -> Result<Self> {
+        let bytes = w as usize * h as usize * 4;
+        let fd: OwnedFd = memfd_create("glyphbg", MemfdFlags::CLOEXEC)?;
+        ftruncate(&fd, bytes as u64)?;
+        // SAFETY: a fresh mapping of a file we just sized; nothing else uses it.
+        let pixels = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                bytes,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )?
+        }
+        .cast::<u32>();
+        let pool = shm.create_pool(fd.as_fd(), bytes as i32, qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, index);
+        pool.destroy();
+        // SAFETY: the mapping holds w*h pixels and outlives the slot (see Drop).
+        let slot = unsafe { Slot::new(pixels, w, h)? };
+        Ok(Self {
+            slot: Some(slot),
+            pixels,
+            bytes,
+            buffer,
+            busy: false,
+        })
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.slot = None;
+        self.buffer.destroy();
+        // SAFETY: mapped in Frame::new, and the slot that used it is gone.
+        let _ = unsafe { munmap(self.pixels.cast(), self.bytes) };
+    }
+}
+
+#[derive(Default)]
+struct Globals {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+}
+
+struct State {
+    globals: Globals,
+    follow_pointer: bool,
+    /// Logical size of the monitor, once known.
+    size: Option<(i32, i32)>,
+    resized: bool,
+    closed: bool,
+    frame_pending: bool,
+    frames: Vec<Frame>,
+    /// Where the supervisor, and the mouse while it is over us, point.
+    aim: Option<(f32, f32)>,
+    pointer: Option<(f32, f32)>,
+    mouse: Option<wl_pointer::WlPointer>,
+    /// There may be something new to draw.
+    awake: bool,
+}
+
+impl State {
+    fn target(&self) -> (f32, f32) {
+        self.pointer.or(self.aim).unwrap_or((0.6, 0.4))
+    }
+
+    fn point(&mut self, x: f64, y: f64) {
+        if let Some((w, h)) = self.size {
+            self.pointer = Some(((x / f64::from(w)) as f32, (y / f64::from(h)) as f32));
+            self.awake = true;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Order {
+    Aim(f32, f32),
+    Run,
+    Freeze,
+}
+
+fn parse_order(line: &str) -> Option<Order> {
+    let mut words = line.split_ascii_whitespace();
+    let order = match words.next()? {
+        "run" => Order::Run,
+        "freeze" => Order::Freeze,
+        "aim" => {
+            let mut number = || words.next()?.parse::<f32>().ok().filter(|n| n.is_finite());
+            Order::Aim(number()?, number()?)
+        }
+        _ => return None,
+    };
+    words.next().is_none().then_some(order)
+}
+
+fn cpu_time() -> Duration {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+pub fn run(options: Options) -> Result<()> {
+    // The wallpaper never competes with real work.
+    let _ = rustix::process::nice(5);
+    let mut scene = Scene::open(&options.scene)?;
+    let mut governor = Governor::new(options.detail);
+
+    let connection = Connection::connect_to_env().context("connecting to Wayland")?;
+    let mut queue = connection.new_event_queue::<State>();
+    let qh = queue.handle();
+    connection.display().get_registry(&qh, ());
+    let mut state = State {
+        globals: Globals::default(),
+        follow_pointer: options.pointer,
+        size: None,
+        resized: false,
+        closed: false,
+        frame_pending: false,
+        frames: Vec::new(),
+        aim: None,
+        pointer: None,
+        mouse: None,
+        awake: true,
+    };
+    // Once for the globals, once for the output names.
+    queue.roundtrip(&mut state)?;
+    queue.roundtrip(&mut state)?;
+
+    let output = state
+        .globals
+        .outputs
+        .iter()
+        .find(|(_, name)| name.as_deref() == Some(&options.output))
+        .map(|(o, _)| o.clone())
+        .with_context(|| format!("no output called {:?}", options.output))?;
+    let compositor = state.globals.compositor.clone().context("no wl_compositor")?;
+    let shm = state.globals.shm.clone().context("no wl_shm")?;
+    let shell = state
+        .globals
+        .layer_shell
+        .clone()
+        .context("the compositor has no layer-shell")?;
+
+    let surface = compositor.create_surface(&qh, ());
+    let viewport = state
+        .globals
+        .viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&surface, &qh, ()));
+    let layer = match options.layer {
+        Layer::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
+        Layer::Auto | Layer::Background => zwlr_layer_shell_v1::Layer::Background,
+    };
+    let layer_surface = shell.get_layer_surface(&surface, Some(&output), layer, "glyphbg".into(), &qh, ());
+    layer_surface.set_anchor(zwlr_layer_surface_v1::Anchor::all());
+    layer_surface.set_size(0, 0);
+    layer_surface.set_exclusive_zone(-1);
+    if !options.pointer {
+        let nothing = compositor.create_region(&qh, ());
+        surface.set_input_region(Some(&nothing));
+        nothing.destroy();
+    }
+    surface.commit();
+
+    let stdin = std::io::stdin();
+    rustix::io::ioctl_fionbio(&stdin, true)?;
+    let mut input = Vec::new();
+    let mut frozen = options.frozen;
+    let mut drawn = false;
+    let mut next = Instant::now();
+
+    while !state.closed {
+        queue.dispatch_pending(&mut state)?;
+
+        if state.resized
+            && let Some((w, h)) = state.size
+        {
+            state.resized = false;
+            let scale = match viewport {
+                Some(_) if w >= 640 && h >= 360 => SCALES[governor.level],
+                _ => 1.0,
+            };
+            let (bw, bh) = ((w as f32 / scale).ceil() as i32, (h as f32 / scale).ceil() as i32);
+            if let Some(v) = &viewport {
+                v.set_destination(w, h);
+            }
+            state.frames.clear();
+            for i in 0..2 {
+                state.frames.push(Frame::new(&shm, &qh, i, bw, bh)?);
+            }
+            // Even a frozen picture has to fill the new size.
+            drawn = false;
+        }
+
+        let due = !state.frames.is_empty()
+            && !state.frame_pending
+            && (!drawn || (!frozen && state.awake && Instant::now() >= next));
+        if due && let Some(i) = state.frames.iter().position(|f| !f.busy) {
+            let started = Instant::now();
+            let cpu = cpu_time();
+            let (x, y) = state.target();
+            state.awake = scene.aim(x, y);
+            if state.awake || !drawn {
+                let frame = &mut state.frames[i];
+                let slot = frame.slot.as_mut().context("frame without a slot")?;
+                let mut bounds = scene.render(slot);
+                if !drawn {
+                    let (w, h) = (i32::MAX, i32::MAX);
+                    bounds = crate::scene::Bounds { x: 0, y: 0, w, h };
+                }
+                if !bounds.is_empty() {
+                    surface.attach(Some(&frame.buffer), 0, 0);
+                    surface.damage_buffer(bounds.x, bounds.y, bounds.w, bounds.h);
+                    surface.frame(&qh, ());
+                    surface.commit();
+                    frame.busy = true;
+                    state.frame_pending = true;
+                }
+                next = started + scene.pace();
+                if drawn && governor.weigh(cpu_time().saturating_sub(cpu), scene.pace()) {
+                    state.resized = true;
+                }
+                if !drawn {
+                    drawn = true;
+                    state.awake = true;
+                    connection.flush()?;
+                    let mut out = std::io::stdout();
+                    let _ = writeln!(out, "ready").and_then(|()| out.flush());
+                }
+            }
+            if state.resized {
+                continue;
+            }
+        }
+
+        let animating = !frozen && state.awake && !state.frame_pending && !state.frames.is_empty();
+        let timeout = animating.then(|| {
+            // Waiting for a buffer is ended by its release event instead.
+            let wait = match state.frames.iter().any(|f| !f.busy) {
+                true => next.saturating_duration_since(Instant::now()),
+                false => Duration::from_secs(1),
+            };
+            Timespec {
+                tv_sec: wait.as_secs() as _,
+                tv_nsec: wait.subsec_nanos() as _,
+            }
+        });
+
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let mut flags = PollFlags::IN;
+        match connection.flush() {
+            Ok(()) => {}
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                flags |= PollFlags::OUT;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let (wayland_ready, orders_ready) = {
+            let fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&fd, flags), PollFd::new(&stdin, PollFlags::IN)];
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let any = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+            (fds[0].revents().intersects(any), fds[1].revents().intersects(any))
+        };
+        if wayland_ready {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop(guard);
+        }
+        if orders_ready {
+            let mut buf = [0u8; 1024];
+            match rustix::io::read(&stdin, &mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => input.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            while let Some(end) = input.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = input.drain(..=end).collect();
+                match std::str::from_utf8(&line).ok().and_then(parse_order) {
+                    Some(Order::Aim(x, y)) => {
+                        state.aim = Some((x, y));
+                        state.awake = true;
+                    }
+                    Some(Order::Run) => frozen = false,
+                    Some(Order::Freeze) => frozen = true,
+                    None => bail!("bad order: {:?}", String::from_utf8_lossy(&line)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        let g = &mut state.globals;
+        if interface == wl_compositor::WlCompositor::interface().name && version >= 4 {
+            g.compositor = Some(registry.bind(name, 4, qh, ()));
+        } else if interface == wl_shm::WlShm::interface().name {
+            g.shm = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == zwlr_layer_shell_v1::ZwlrLayerShellV1::interface().name {
+            g.layer_shell = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == wp_viewporter::WpViewporter::interface().name {
+            g.viewporter = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == wl_output::WlOutput::interface().name && version >= 4 {
+            g.outputs.push((registry.bind(name, 4, qh, ()), None));
+        } else if interface == wl_seat::WlSeat::interface().name && version >= 3 && state.follow_pointer {
+            registry.bind::<wl_seat::WlSeat, _, _>(name, 3, qh, ());
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(o) = state.globals.outputs.iter_mut().find(|(o, _)| o == output)
+        {
+            o.1 = Some(name);
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // Mice come and go, so this can be sent many times.
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(c),
+        } = event
+        else {
+            return;
+        };
+        if !c.contains(wl_seat::Capability::Pointer) {
+            if let Some(mouse) = state.mouse.take() {
+                mouse.release();
+            }
+            state.pointer = None;
+            state.awake = true;
+        } else if state.mouse.is_none() {
+            state.mouse = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x: x,
+                surface_y: y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x: x,
+                surface_y: y,
+                ..
+            } => state.point(x, y),
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer = None;
+                state.awake = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                surface.ack_configure(serial);
+                let ok = (1..=16384).contains(&width)
+                    && (1..=16384).contains(&height)
+                    && u64::from(width) * u64::from(height) <= 1 << 25;
+                if !ok {
+                    eprintln!("glyphbg: can't draw a {width}x{height} output");
+                    state.closed = true;
+                    return;
+                }
+                let size = Some((width as i32, height as i32));
+                if state.size != size {
+                    state.size = size;
+                    state.resized = true;
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => state.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event
+            && let Some(f) = state.frames.get_mut(*index)
+            && f.buffer == *buffer
+        {
+            f.busy = false;
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.frame_pending = false;
+    }
+}
+
+delegate_noop!(State: wl_compositor::WlCompositor);
+delegate_noop!(State: wl_region::WlRegion);
+delegate_noop!(State: wl_shm_pool::WlShmPool);
+delegate_noop!(State: zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(State: wp_viewporter::WpViewporter);
+delegate_noop!(State: wp_viewport::WpViewport);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUDGET: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn orders() {
+        assert_eq!(parse_order("aim 0.5 -1.25\n"), Some(Order::Aim(0.5, -1.25)));
+        assert_eq!(parse_order("run"), Some(Order::Run));
+        assert_eq!(parse_order("freeze"), Some(Order::Freeze));
+        for bad in ["", "aim", "aim 1", "aim nan 0", "aim 1 2 3", "run now", "dance"] {
+            assert_eq!(parse_order(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn governor_leaves_a_fast_machine_alone() {
+        let mut g = Governor::new(Detail::Auto);
+        assert!((0..1000).all(|_| !g.weigh(Duration::from_millis(2), BUDGET)));
+        assert_eq!(g.level, 0);
+    }
+
+    #[test]
+    fn governor_coarsens_and_then_refines() {
+        let mut g = Governor::new(Detail::Auto);
+        assert!((0..6).any(|_| g.weigh(Duration::from_millis(19), BUDGET)));
+        assert_eq!(g.level, 2, "skips to the first level that is cheap enough");
+        assert!((0..700).any(|_| g.weigh(Duration::from_micros(500), BUDGET)));
+        assert_eq!(g.level, 1);
+    }
+
+    #[test]
+    fn governor_respects_a_fixed_level() {
+        let mut g = Governor::new(Detail::Full);
+        assert!((0..100).all(|_| !g.weigh(BUDGET * 2, BUDGET)));
+        assert_eq!(Governor::new(Detail::Light).level, LIGHT);
+    }
+}

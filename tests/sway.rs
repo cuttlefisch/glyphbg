@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! End-to-end tests against a real, headless Sway with two monitors.
+//! They need sway, swaybg, grim and foot, so they only run when asked:
+//!
+//!     cargo test --test sway -- --ignored
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::{Connection, Dispatch, EventQueue, delegate_noop};
+use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+
+const SWAY_CONFIG: &str = "
+output HEADLESS-1 resolution 1280x720 position 0 0
+output HEADLESS-2 resolution 800x600 position 1280 0
+output * bg #203040 solid_color
+focus_follows_mouse no
+";
+/// The colour swaybg paints.
+const SWAYBG: [u8; 3] = [0x20, 0x30, 0x40];
+
+struct Session {
+    dir: tempfile::TempDir,
+    children: Vec<Child>,
+    display: String,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for c in self.children.iter_mut().rev() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn eventually(what: &str, mut test: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !test() {
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Session {
+    fn start(config: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::create_dir_all(p.join("power/AC")).unwrap();
+        fs::create_dir_all(p.join("power/BAT0")).unwrap();
+        fs::write(p.join("power/AC/type"), "Mains").unwrap();
+        fs::write(p.join("power/BAT0/type"), "Battery").unwrap();
+        fs::write(p.join("power/BAT0/status"), "Full").unwrap();
+        fs::write(p.join("sway.conf"), SWAY_CONFIG).unwrap();
+        fs::write(p.join("glyphbg.toml"), config).unwrap();
+        let mut s = Self {
+            dir,
+            children: Vec::new(),
+            display: String::new(),
+        };
+        s.plug(true);
+        let sway = s
+            .command("sway")
+            .arg("-c")
+            .arg(s.path("sway.conf"))
+            .spawn()
+            .expect("sway");
+        s.children.push(sway);
+        eventually("Sway starts", || {
+            s.display = fs::read_dir(s.dir.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().into_string().unwrap())
+                .find(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+                .unwrap_or_default();
+            !s.display.is_empty()
+                && s.command("swaymsg")
+                    .args(["-t", "get_version"])
+                    .status()
+                    .unwrap()
+                    .success()
+        });
+        // Which monitor has focus at first depends on the Sway version.
+        s.sway("focus output HEADLESS-1");
+        eventually("swaybg draws", || {
+            s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
+        });
+        let daemon = s
+            .command(env!("CARGO_BIN_EXE_glyphbg"))
+            .arg("-c")
+            .arg(s.path("glyphbg.toml"))
+            .spawn()
+            .unwrap();
+        s.children.push(daemon);
+        eventually("the wallpaper draws", || {
+            s.pixel(10, 10) != SWAYBG && s.pixel(1290, 10) != SWAYBG
+        });
+        s
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.env("XDG_RUNTIME_DIR", self.dir.path())
+            .env("SWAYSOCK", self.path("sway.sock"))
+            .env("GLYPHBG_POWER_DIR", self.path("power"))
+            .env("GLYPHBG_POWER_POLL_MS", "100")
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_RENDERER", "pixman")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env("WLR_HEADLESS_OUTPUTS", "2")
+            .env_remove("DISPLAY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match self.display.is_empty() {
+            true => c.env_remove("WAYLAND_DISPLAY"),
+            false => c.env("WAYLAND_DISPLAY", &self.display),
+        };
+        c
+    }
+
+    fn sway(&self, command: &str) {
+        assert!(
+            self.command("swaymsg").arg(command).status().unwrap().success(),
+            "{command}"
+        );
+    }
+
+    fn glyphbg(&self, args: &[&str]) -> String {
+        let out = self
+            .command(env!("CARGO_BIN_EXE_glyphbg"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn shot(&self, area: &str) -> Vec<u8> {
+        let out = self
+            .command("grim")
+            .args(["-g", area, "-t", "ppm", "-"])
+            .stdout(Stdio::piped())
+            .output()
+            .expect("grim");
+        out.stdout
+    }
+
+    fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
+        let shot = self.shot(&format!("{x},{y} 1x1"));
+        shot.get(shot.len().saturating_sub(3)..)
+            .and_then(|p| p.try_into().ok())
+            .unwrap_or_default()
+    }
+
+    fn screen(&self) -> Vec<u8> {
+        self.shot("0,0 1280x720")
+    }
+
+    fn is_moving(&self) -> bool {
+        let before = self.screen();
+        std::thread::sleep(Duration::from_millis(700));
+        before != self.screen()
+    }
+
+    fn plug(&self, online: bool) {
+        fs::write(self.path("power/AC/online"), if online { "1" } else { "0" }).unwrap();
+    }
+
+    fn wait_status(&self, text: &str) {
+        eventually(text, || self.glyphbg(&["status"]).contains(text));
+    }
+}
+
+/// Headless Sway has no mouse, so plug in a virtual one.
+struct Mouse {
+    queue: EventQueue<Nothing>,
+    pointer: ZwlrVirtualPointerV1,
+}
+
+struct Nothing;
+delegate_noop!(Nothing: ZwlrVirtualPointerManagerV1);
+delegate_noop!(Nothing: ZwlrVirtualPointerV1);
+impl Dispatch<WlRegistry, GlobalListContents> for Nothing {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Mouse {
+    fn new(s: &Session) -> Self {
+        let socket = std::os::unix::net::UnixStream::connect(s.path(&s.display)).unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let (globals, queue) = registry_queue_init::<Nothing>(&connection).unwrap();
+        let qh = queue.handle();
+        let manager: ZwlrVirtualPointerManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let pointer = manager.create_virtual_pointer(None, &qh, ());
+        Self { queue, pointer }
+    }
+
+    /// Move to a position in the 2080x720 layout.
+    fn go(&mut self, x: u32, y: u32) {
+        self.pointer.motion_absolute(0, x, y, 2080, 720);
+        self.pointer.frame();
+        self.queue.roundtrip(&mut Nothing).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn freezes_on_battery_and_resumes_on_mains() {
+    let s = Session::start("scene = 'castle'"); // never rests by itself
+    assert!(s.is_moving());
+    s.plug(false);
+    s.wait_status("power: battery");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!s.is_moving(), "still moving on battery");
+    assert_ne!(s.pixel(10, 10), SWAYBG, "the picture should stay up");
+    s.plug(true);
+    s.wait_status("power: mains");
+    assert!(s.is_moving());
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn hides_on_battery_when_asked() {
+    let s = Session::start("on_battery = 'hide'");
+    s.plug(false);
+    eventually("the Sway wallpaper shows", || {
+        s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
+    });
+    s.plug(true);
+    eventually("the scene is back", || {
+        s.pixel(10, 10) != SWAYBG && s.pixel(1290, 10) != SWAYBG
+    });
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn monitors_are_independent_and_hotplug() {
+    let s = Session::start("scene = 'eye'\n[output.HEADLESS-2]\nscene = 'koi'");
+    let status = s.glyphbg(&["status"]);
+    assert!(status.contains("HEADLESS-1: eye (moving)") && status.contains("HEADLESS-2: koi (moving)"));
+    s.sway("output HEADLESS-2 disable");
+    eventually("the monitor is dropped", || {
+        !s.glyphbg(&["status"]).contains("HEADLESS-2")
+    });
+    s.sway("output HEADLESS-2 enable");
+    s.wait_status("HEADLESS-2: koi (moving)");
+    s.sway("output HEADLESS-1 resolution 1024x768");
+    s.wait_status("HEADLESS-1: eye (moving)");
+    eventually("the new size is filled", || s.pixel(1000, 760) != SWAYBG);
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn survives_a_sway_reload() {
+    let s = Session::start("scene = 'eye'");
+    s.sway("reload");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_ne!(s.pixel(10, 10), SWAYBG, "swaybg ended up on top");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn looks_at_the_mouse() {
+    let s = Session::start("scene = 'eye'");
+    eventually("the eye comes to rest", || !s.is_moving());
+    for _ in 0..2 {
+        // Twice, because mice get unplugged.
+        let before = s.screen();
+        let mut mouse = Mouse::new(&s);
+        std::thread::sleep(Duration::from_millis(300));
+        mouse.go(1200, 700);
+        eventually("the eye looks at the mouse", || {
+            mouse.go(1201, 700);
+            s.screen() != before
+        });
+        eventually("the eye settles on it", || !s.is_moving());
+        let at_mouse = s.screen();
+        drop(mouse);
+        eventually("the eye looks away again", || s.screen() != at_mouse);
+    }
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn every_monitor_looks_at_the_focused_window() {
+    let mut s = Session::start("scene = 'eye'");
+    let other = "1280,0 800x600";
+    eventually("the eyes come to rest", || !s.is_moving());
+    let before = s.shot(other);
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("the eye on the other monitor turns", || s.shot(other) != before);
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn rests_under_fullscreen() {
+    let mut s = Session::start("scene = 'eye'");
+    let foot = s.command("foot").spawn().expect("foot");
+    s.children.push(foot);
+    eventually("the window goes fullscreen", || {
+        s.command("swaymsg")
+            .args(["fullscreen", "enable"])
+            .status()
+            .unwrap()
+            .success()
+            && s.glyphbg(&["status"]).contains("HEADLESS-1: eye (still)")
+    });
+    s.wait_status("HEADLESS-2: eye (moving)");
+    s.sway("fullscreen disable");
+    s.wait_status("HEADLESS-1: eye (moving)");
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn commands_change_the_scene_and_quit() {
+    let mut s = Session::start("scene = 'eye'");
+    s.glyphbg(&["set", "koi", "--output", "HEADLESS-2"]);
+    let status = s.glyphbg(&["status"]);
+    assert!(status.contains("HEADLESS-1: eye") && status.contains("HEADLESS-2: koi"));
+    s.glyphbg(&["next"]);
+    s.wait_status("HEADLESS-1: skull");
+    s.glyphbg(&["pause"]);
+    s.wait_status("(paused)");
+    assert_eq!(s.glyphbg(&["quit"]).trim(), "stopping");
+    let mut daemon = s.children.pop().unwrap();
+    eventually("the daemon exits", || {
+        daemon.try_wait().unwrap().is_some_and(|c| c.success())
+    });
+    eventually("nothing is left on screen", || s.pixel(10, 10) == SWAYBG);
+}
