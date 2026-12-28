@@ -12,7 +12,8 @@ All 63 scenes are theirs, included unmodified. See [Credits](#credits).
 
 ## Features
 
-- One scene per monitor, with hotplug
+- One scene per monitor, with hotplug — or, with `span = true`, one scene across
+  every monitor so a creature swims the whole desktop ([docs/span-mode.md](docs/span-mode.md))
 - Follows the focused window, and the mouse while it is over the wallpaper
 - On battery: freeze the picture, or hide it to show your normal wallpaper
 - Holds still under fullscreen windows

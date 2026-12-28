@@ -1,0 +1,89 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Span mode: one engine scene across every monitor
+
+With `span = true` in the config, glyphbg drives the **real engine** across the
+**union of all outputs**: it renders the whole-desktop world once, fed a single
+global aim, and lets Sway present each monitor its own view. The creature swims
+the entire desktop with the engine's own motion and glyph art — nothing is
+re-implemented. The default stays independent per-monitor scenes.
+
+## Rendering model
+
+Scale and rotation are delegated to the compositor, so span is crisp on
+fractional-scale panels and correct on rotated outputs.
+
+- **One union canvas at device resolution.** From `swaymsg -t get_outputs`
+  logical rects, `Wl×Hl` is their union and `smax = max(output.scale)`. The
+  canvas is `W = Wl*smax × H = Hl*smax` device pixels. One `wl_shm` canvas; a
+  `scene::Slot` over it; the engine renders the whole world into it (its
+  `S = h/1036` gives finer detail at higher resolution — crisper for free).
+- **Per output: one shared buffer + a viewport.** Every output surface attaches
+  the **same** `wl_buffer` (the whole canvas). Each sets `wp_viewport`:
+  - `set_source(ox*smax, oy*smax, ow*smax, oh*smax)` — the output's device
+    sub-rect in the shared canvas (`ox,oy,ow,oh` are its logical rect).
+  - `set_destination(ow, oh)` — the output's logical size.
+
+  The compositor scales source→dest and applies the output's own `scale` and
+  `transform` to the panel. Zero-copy, crisp, rotation-correct, no bespoke
+  scaling or rotation code.
+- **Aim** is `[0,1]` over the union: `x = (px-minx)/Wl`, `y = (py-miny)/Hl`,
+  from the focused window (daemon) or the mouse over bare wallpaper (read on the
+  scene surfaces, which carry the pointer; no separate overlay).
+- **Damage.** The engine's damage box is in canvas (device) pixels; per output it
+  is intersected with that output's device sub-rect and committed as buffer
+  damage. The first frame into each canvas is a full redraw.
+
+Two device canvases are double-buffered (mirroring the per-monitor renderer):
+each frame all surfaces attach the current canvas, and a canvas is reused once
+every surface has released it.
+
+## Lifecycle
+
+Reuses the daemon's existing machinery. The span renderer has the same
+Moving / Still / Nothing states as a per-monitor one, and `wanted()` is fed
+`layout.all_covered` as `covered` — so fullscreen freezes the scene only when a
+window covers *every* output.
+
+- **Power / pause / fullscreen.** `on_battery` (freeze/hide/run) and `pause`
+  drive run/freeze or stop the renderer, exactly as for per-monitor renderers.
+- **Hotplug / resolution / scale / transform change.** Any change to the union
+  or an output's placement rebuilds the canvas and every viewport, so the daemon
+  restarts the one span renderer; unchanged output sets are left alone.
+- **Suspend / resume.** The `memfd` shm survives; on resume the surface
+  reconfigure forces a full redraw, and the engine ignores wall-clock (clamped
+  `dt`), so motion does not lurch.
+- **`swaymsg reload`.** Same `RELOAD_SETTLE` + swaybg coexistence as before.
+- **Enable/disable at runtime.** Flipping `span` and running `glyphbg reload`
+  switches between per-monitor and span without restarting the daemon.
+- **Crashes.** The usual `MAX_CRASHES`/`HEALTHY_AFTER` policy; after giving up,
+  `status` shows `span: <scene> (failed)` and your `output * bg` shows through.
+
+## CLI
+
+- `status` shows a single `span:` line instead of one per monitor.
+- `set` / `next` / `prev` change the one scene; `--output` is ignored (noted in
+  the reply).
+- `[output.*]` overrides are ignored (a warning is printed when the config loads).
+
+## Testing
+
+- **L1 — unit tests (`cargo test`).** Pure geometry: union bbox, `smax`, viewport
+  source-rect, device-rect, damage intersect, aim normalize, layout parsing, and
+  the span `wanted()` wiring.
+- **L2 — offscreen union render (`glyphbg span-snapshot`).** A hidden debug
+  command: simulate a layout (`--layout name:x,y,w,h[,scale[,transform]]` entries,
+  `;`-joined) or read live Sway, render N ticks at an aim, and write the full
+  union PNG plus each output's viewport crop (source-rect + transform applied in
+  software). Zero hardware; confirms spanning, crop alignment, mixed-scale
+  sharpness and rotation. Example:
+
+      glyphbg span-snapshot shark /tmp/out \
+        --layout "eDP-1:0,0,1564,1043,1.44;DP-1:1564,0,1920,1080,1;ROT:3484,0,1080,1920,1,90"
+
+## Out of scope (for now)
+
+- A dynamic render-scale governor in span: it always renders at `smax`. A later
+  governor could lower the render scale and let the viewport upscale, trading
+  quality for CPU on large unions.
+- Backporting this device-pixel path to the per-monitor renderer (which would
+  fix its softness on scaled monitors).
