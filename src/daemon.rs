@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -694,7 +695,7 @@ fn spawn(
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
-    let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
+    let mut command = this_program();
     command
         .arg("render")
         .args(["--output", output, "--scene", scene])
@@ -710,6 +711,19 @@ fn spawn(
     spawn_renderer(command, moving, id, tx)
 }
 
+/// This same program, to run again as a renderer.
+///
+/// Through /proc, not by its path: once an upgrade has replaced the file, the
+/// path names another build, or nothing at all (`current_exe()` then ends in
+/// " (deleted)"), and no renderer could be started until the wallpaper itself
+/// was. The link still leads to the program that is running.
+fn this_program() -> Command {
+    let mut command = Command::new("/proc/self/exe");
+    // Under its usual name in `ps`.
+    command.arg0(std::env::args_os().next().unwrap_or_else(|| "glyphbg".into()));
+    command
+}
+
 fn spawn_span(
     config: &Config,
     layer: Layer,
@@ -718,7 +732,7 @@ fn spawn_span(
     id: u64,
     tx: &Sender<Msg>,
 ) -> Result<Renderer> {
-    let mut command = Command::new(std::env::current_exe().context("finding the glyphbg binary")?);
+    let mut command = this_program();
     command
         .arg("span")
         .args(["--scene", scene])

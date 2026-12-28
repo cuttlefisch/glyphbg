@@ -4,8 +4,9 @@
 //!
 //!     cargo test --test sway -- --ignored
 
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,11 @@ fn eventually(what: &str, mut test: impl FnMut() -> bool) {
 
 impl Session {
     fn start(config: &str) -> Self {
+        Self::start_as(config, Path::new(env!("CARGO_BIN_EXE_glyphbg")))
+    }
+
+    /// Start the wallpaper from the given copy of the binary.
+    fn start_as(config: &str, binary: &Path) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         fs::create_dir_all(p.join("power/AC")).unwrap();
@@ -91,7 +97,7 @@ impl Session {
             s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
         });
         let daemon = s
-            .command(env!("CARGO_BIN_EXE_glyphbg"))
+            .command(binary)
             .arg("-c")
             .arg(s.path("glyphbg.toml"))
             .spawn()
@@ -107,7 +113,7 @@ impl Session {
         self.dir.path().join(name)
     }
 
-    fn command(&self, program: &str) -> Command {
+    fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(program);
         c.env("XDG_RUNTIME_DIR", self.dir.path())
             .env("SWAYSOCK", self.path("sway.sock"))
@@ -381,6 +387,22 @@ fn span_takes_a_fractional_scale() {
     std::thread::sleep(Duration::from_secs(2));
     s.wait_status("span: castle (moving)");
     assert!(s.moves("1024,0 801x600"));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn outlives_its_own_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = home.path().join("glyphbg");
+    fs::copy(env!("CARGO_BIN_EXE_glyphbg"), &binary).unwrap();
+    let s = Session::start_as("scene = 'eye'", &binary);
+    // What `cargo install` and a package manager do, with the wallpaper running.
+    fs::remove_file(&binary).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_glyphbg"), &binary).unwrap();
+    // A new scene needs a new renderer.
+    s.glyphbg(&["set", "castle"]);
+    s.wait_status("HEADLESS-1: castle (moving)");
+    eventually("the new scene draws", || s.is_moving());
 }
 
 #[test]
