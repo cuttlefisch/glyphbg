@@ -425,7 +425,12 @@ impl Daemon {
         if let Some(span) = self.span.as_mut() {
             span.renderer = None;
         }
-        let show = wanted(&self.config, self.on_battery, self.paused, self.layout.all_covered);
+        let show = wanted(
+            &self.config,
+            self.on_battery,
+            self.paused,
+            self.layout.all_covered,
+        );
         if show != Show::Nothing {
             self.start_span(show == Show::Moving);
         }
@@ -442,11 +447,17 @@ impl Daemon {
         if self.span.is_some() {
             let span = self.span.as_mut().unwrap();
             if span.renderer.as_ref().is_some_and(|r| r.id == id) {
-                let healthy = span.renderer.as_ref().is_some_and(|r| r.started.elapsed() > HEALTHY_AFTER);
+                let healthy = span
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.started.elapsed() > HEALTHY_AFTER);
                 span.renderer = None;
                 span.crashes = if healthy { 1 } else { span.crashes + 1 };
                 if span.crashes >= MAX_CRASHES {
-                    eprintln!("glyphbg: span scene {:?} keeps failing, giving up on it", span.scene);
+                    eprintln!(
+                        "glyphbg: span scene {:?} keeps failing, giving up on it",
+                        span.scene
+                    );
                 }
             }
             // An unplugged monitor also ends the renderer, so take stock.

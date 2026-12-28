@@ -429,7 +429,9 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     }
 
     for i in 0..2 {
-        state.canvases.push(Canvas::new(&shm, &qh, i, canvas_size.0, canvas_size.1)?);
+        state
+            .canvases
+            .push(Canvas::new(&shm, &qh, i, canvas_size.0, canvas_size.1)?);
     }
 
     let stdin = std::io::stdin();
@@ -465,7 +467,10 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
             let force = !drawn || !state.canvases[ci].primed;
             if state.awake || force {
                 let bounds = {
-                    let slot = state.canvases[ci].slot.as_mut().context("canvas without a slot")?;
+                    let slot = state.canvases[ci]
+                        .slot
+                        .as_mut()
+                        .context("canvas without a slot")?;
                     scene.render(slot)
                 };
                 let changed = (bounds.x, bounds.y, bounds.w, bounds.h);
@@ -795,7 +800,10 @@ pub fn parse_layout(spec: &str) -> Result<Vec<OutputGeom>> {
                 height: n(3)?,
             },
             scale: f.get(4).map(|s| s.trim().parse()).transpose()?.unwrap_or(1.0),
-            transform: f.get(5).map(|s| Transform::parse(s.trim())).unwrap_or(Transform::Normal),
+            transform: f
+                .get(5)
+                .map(|s| Transform::parse(s.trim()))
+                .unwrap_or(Transform::Normal),
         });
     }
     if out.is_empty() {
@@ -817,10 +825,9 @@ fn oriented(src: &[u32], w: i32, h: i32, t: Transform) -> (Vec<u32>, i32, i32) {
         for x in 0..w {
             // Optional horizontal flip first, then rotation.
             let (fx, fy) = match t {
-                Transform::Flipped
-                | Transform::Flipped90
-                | Transform::Flipped180
-                | Transform::Flipped270 => (w - 1 - x, y),
+                Transform::Flipped | Transform::Flipped90 | Transform::Flipped180 | Transform::Flipped270 => {
+                    (w - 1 - x, y)
+                }
                 _ => (x, y),
             };
             let (dx, dy) = match t {
@@ -905,7 +912,10 @@ mod tests {
 
     #[test]
     fn union_spans_every_output() {
-        let g = [geom("A", 0.0, 0.0, 1564.0, 1043.0, 1.0), geom("B", 1564.0, 0.0, 1920.0, 1080.0, 1.0)];
+        let g = [
+            geom("A", 0.0, 0.0, 1564.0, 1043.0, 1.0),
+            geom("B", 1564.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
         let u = Union::of(&g).unwrap();
         assert_eq!((u.minx, u.miny), (0.0, 0.0));
         assert_eq!((u.wl, u.hl), (3484.0, 1080.0));
@@ -915,7 +925,10 @@ mod tests {
 
     #[test]
     fn smax_is_the_highest_scale_and_scales_the_canvas() {
-        let g = [geom("A", 0.0, 0.0, 1000.0, 1000.0, 1.44), geom("B", 1000.0, 0.0, 1000.0, 1000.0, 1.0)];
+        let g = [
+            geom("A", 0.0, 0.0, 1000.0, 1000.0, 1.44),
+            geom("B", 1000.0, 0.0, 1000.0, 1000.0, 1.0),
+        ];
         let u = Union::of(&g).unwrap();
         assert_eq!(u.smax, 1.44);
         assert_eq!(u.canvas(), (2880, 1440));
@@ -923,7 +936,10 @@ mod tests {
 
     #[test]
     fn offsets_and_negative_origins_are_handled() {
-        let g = [geom("A", -500.0, -200.0, 500.0, 400.0, 1.0), geom("B", 0.0, 0.0, 800.0, 600.0, 1.0)];
+        let g = [
+            geom("A", -500.0, -200.0, 500.0, 400.0, 1.0),
+            geom("B", 0.0, 0.0, 800.0, 600.0, 1.0),
+        ];
         let u = Union::of(&g).unwrap();
         assert_eq!((u.minx, u.miny), (-500.0, -200.0));
         assert_eq!((u.wl, u.hl), (1300.0, 800.0));
@@ -933,7 +949,10 @@ mod tests {
 
     #[test]
     fn source_rect_is_the_device_sub_rect() {
-        let g = [geom("A", 0.0, 0.0, 1000.0, 1000.0, 2.0), geom("B", 1000.0, 0.0, 1000.0, 1000.0, 1.0)];
+        let g = [
+            geom("A", 0.0, 0.0, 1000.0, 1000.0, 2.0),
+            geom("B", 1000.0, 0.0, 1000.0, 1000.0, 1.0),
+        ];
         let u = Union::of(&g).unwrap();
         assert_eq!(u.source(&g[0]), (0.0, 0.0, 2000.0, 2000.0));
         assert_eq!(u.source(&g[1]), (2000.0, 0.0, 2000.0, 2000.0));
@@ -942,7 +961,10 @@ mod tests {
 
     #[test]
     fn aim_normalizes_to_the_union() {
-        let g = [geom("A", 0.0, 0.0, 1000.0, 500.0, 1.0), geom("B", 1000.0, 0.0, 1000.0, 500.0, 1.0)];
+        let g = [
+            geom("A", 0.0, 0.0, 1000.0, 500.0, 1.0),
+            geom("B", 1000.0, 0.0, 1000.0, 500.0, 1.0),
+        ];
         let u = Union::of(&g).unwrap();
         assert_eq!(u.aim((1000.0, 250.0)), (0.5, 0.5));
         assert_eq!(u.aim((0.0, 0.0)), (0.0, 0.0));
