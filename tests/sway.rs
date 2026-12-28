@@ -167,6 +167,29 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The colour most of an area has.
+    fn ground(&self, area: &str) -> [u8; 3] {
+        let shot = self.shot(area);
+        // A binary PPM: three header lines, then three bytes a pixel.
+        let header: usize = shot
+            .split_inclusive(|b| *b == b'\n')
+            .take(3)
+            .map(<[u8]>::len)
+            .sum();
+        let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
+        let body = &shot[header.min(shot.len())..];
+        for i in 0..body.len() / 3 {
+            *counts
+                .entry([body[3 * i], body[3 * i + 1], body[3 * i + 2]])
+                .or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(c, _)| c)
+            .unwrap_or_default()
+    }
+
     fn screen(&self) -> Vec<u8> {
         self.shot("0,0 1280x720")
     }
@@ -430,6 +453,23 @@ fn span_takes_a_render_scale_that_leaves_a_fraction() {
     std::thread::sleep(Duration::from_secs(2));
     s.wait_status("span: castle (moving)");
     assert!(s.is_moving() && s.moves(OTHER));
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn a_scene_is_drawn_in_its_palette() {
+    const GRUVBOX_BG: [u8; 3] = [0x28, 0x28, 0x28];
+    let s = Session::start("scene = 'ink'\n[scenes.ink]\npalette = 'gruvbox'");
+    assert_eq!(s.ground("0,0 1280x720"), GRUVBOX_BG);
+    assert_eq!(s.ground(OTHER), GRUVBOX_BG);
+    // The palette is the ink scene's alone: another scene has its own colours.
+    s.glyphbg(&["set", "castle"]);
+    s.wait_status("HEADLESS-1: castle (moving)");
+    eventually("the castle is drawn", || s.ground("0,0 1280x720") != GRUVBOX_BG);
+    // And in span mode, for every scene.
+    let s = Session::start("scene = 'castle'\nspan = true\npalette = 'gruvbox'");
+    assert_eq!(s.ground("0,0 1280x720"), GRUVBOX_BG);
+    assert_eq!(s.ground(OTHER), GRUVBOX_BG);
 }
 
 #[test]

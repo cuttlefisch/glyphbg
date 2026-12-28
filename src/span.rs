@@ -31,6 +31,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::config::Layer;
+use crate::palette::Palette;
 use crate::render::frame_gap;
 use crate::scene::{Scene, Slot, write_png};
 use crate::sway::{Ipc, Output, Rect};
@@ -44,6 +45,8 @@ pub struct Options {
     pub scale: f32,
     /// The time between frames once the aim has been still for a while.
     pub idle: Option<Duration>,
+    /// Draw in these colours instead of the scene's own.
+    pub palette: Option<Palette>,
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +485,7 @@ pub fn run(options: Options, sway_socket: &Path) -> Result<()> {
     check_canvas(canvas_size)?;
 
     let mut scene = Scene::open(&options.scene)?;
+    scene.set_palette(options.palette.as_ref());
 
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;
     let mut queue = connection.new_event_queue::<State>();
