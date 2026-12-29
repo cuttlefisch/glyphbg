@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -25,12 +26,14 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::config::{Detail, Layer};
+use crate::config::{Config, Detail, Layer, OnBattery};
 use crate::palette::Palette;
 use crate::scene::{Scene, Slot};
 
 pub struct Options {
-    pub output: String,
+    /// The monitor to draw on; without a name, the first one the compositor
+    /// announces. A locker that runs one program a monitor announces just one.
+    pub output: Option<String>,
     pub scene: String,
     pub detail: Detail,
     pub layer: Layer,
@@ -42,6 +45,69 @@ pub struct Options {
     pub palette: Option<Palette>,
     /// Render resolution as a fraction of the monitor's own pixels (0.1..=1.0).
     pub scale: f32,
+    /// Draw as a screensaver: by itself, with nobody sending orders.
+    pub saver: Option<Saver>,
+}
+
+/// What a screensaver does for itself. Behind a screen locker there is no
+/// supervisor to say where to look or when the power changes, and no mouse, so
+/// the aim drifts on its own and the power source is looked at now and then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saver {
+    /// Hold the picture still while on battery.
+    pub rest_on_battery: bool,
+    /// Where the power supplies are read from.
+    pub power: PathBuf,
+    /// The time between looks at them.
+    pub check: Duration,
+}
+
+/// How often a screensaver looks at the power source. Nothing wakes it for a
+/// change, and a few seconds late costs nothing either way.
+pub const POWER_CHECK: Duration = Duration::from_secs(5);
+
+impl Saver {
+    fn rests(&self) -> bool {
+        self.rest_on_battery && crate::power::on_battery(&self.power)
+    }
+}
+
+impl Options {
+    /// A screensaver of `scene`, or of the configured scene, with the
+    /// configuration's palette, detail and render scale. It holds still on
+    /// battery unless the configuration says to carry on there: a lock screen
+    /// has nothing else to show, so `hide` holds still too.
+    pub fn screensaver(config: &Config, scene: Option<String>, power: PathBuf, check: Duration) -> Self {
+        let scene = scene.unwrap_or_else(|| config.scene.clone());
+        let on_battery = crate::power::on_battery(&power);
+        Self {
+            output: None,
+            palette: config.palette_for(&scene),
+            scene,
+            detail: config.detail,
+            layer: Layer::Background,
+            frozen: false,
+            pointer: false,
+            idle: idle_gap(config.idle_fps),
+            scale: config.render_scale_for(on_battery),
+            saver: Some(Saver {
+                rest_on_battery: config.on_battery != OnBattery::Run,
+                power,
+                check,
+            }),
+        }
+    }
+}
+
+/// Where a screensaver's aim is after this long: a slow curve that keeps clear
+/// of the edges and takes a quarter of an hour to come round to where it began.
+/// Most scenes stop once they have caught up with what they watch; this gives
+/// them something that never stops. Across and down are a quarter turn out of
+/// step, so the aim never turns back in both at the same moment, which is the
+/// only time it would stand still.
+pub fn drift(elapsed: Duration) -> (f32, f32) {
+    let angle = |period: f32| elapsed.as_secs_f32() / period * std::f32::consts::TAU;
+    (0.5 + 0.38 * angle(37.0).sin(), 0.5 + 0.34 * angle(23.0).cos())
 }
 
 /// How long the aim must hold still before a scene is slowed to the idle rate.
@@ -317,13 +383,19 @@ pub fn run(options: Options) -> Result<()> {
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
 
-    let output = state
-        .globals
-        .outputs
-        .iter()
-        .find(|(_, name, _)| name.as_deref() == Some(&options.output))
-        .map(|(o, _, _)| o.clone())
-        .with_context(|| format!("no output called {:?}", options.output))?;
+    let output = match &options.output {
+        Some(wanted) => state
+            .globals
+            .outputs
+            .iter()
+            .find(|(_, name, _)| name.as_ref() == Some(wanted))
+            .map(|(o, _, _)| o.clone())
+            .with_context(|| format!("no output called {wanted:?}"))?,
+        None => {
+            let first = state.globals.outputs.first();
+            first.context("the compositor announces no monitor")?.0.clone()
+        }
+    };
     state.ours = Some(output.clone());
     let compositor = state.globals.compositor.clone().context("no wl_compositor")?;
     let shm = state.globals.shm.clone().context("no wl_shm")?;
@@ -360,16 +432,29 @@ pub fn run(options: Options) -> Result<()> {
     }
     surface.commit();
 
+    // A screensaver takes no orders: whatever its standard input is, and a
+    // locker may well close it, is left alone.
     let stdin = std::io::stdin();
-    rustix::io::ioctl_fionbio(&stdin, true)?;
+    if options.saver.is_none() {
+        rustix::io::ioctl_fionbio(&stdin, true)?;
+    }
     let mut input = Vec::new();
-    let mut frozen = options.frozen;
+    let mut frozen = options.frozen || options.saver.as_ref().is_some_and(Saver::rests);
+    let began = Instant::now();
+    let mut checked = began;
     let mut drawn = false;
     // When the last frame was started.
     let mut last: Option<Instant> = None;
 
     while !state.closed {
         queue.dispatch_pending(&mut state)?;
+        if let Some(saver) = &options.saver
+            && saver.rest_on_battery
+            && checked.elapsed() >= saver.check
+        {
+            checked = Instant::now();
+            frozen = saver.rests();
+        }
         // Worked out afresh each time round, so a move ends an idle wait early.
         let gap = frame_gap(scene.pace(), state.moved.elapsed(), options.idle);
         let next = last.map_or_else(Instant::now, |t| t + gap);
@@ -406,8 +491,12 @@ pub fn run(options: Options) -> Result<()> {
         if due && let Some(i) = state.frames.iter().position(|f| !f.busy) {
             let started = Instant::now();
             let cpu = cpu_time();
-            let (x, y) = state.target();
-            state.awake = scene.aim(x, y);
+            let (x, y) = match options.saver {
+                Some(_) => drift(began.elapsed()),
+                None => state.target(),
+            };
+            // A drifting aim is never caught up with for good.
+            state.awake = scene.aim(x, y) || options.saver.is_some();
             if state.awake || !drawn {
                 let frame = &mut state.frames[i];
                 let slot = frame.slot.as_mut().context("frame without a slot")?;
@@ -444,16 +533,22 @@ pub fn run(options: Options) -> Result<()> {
         // Again, now that a frame may just have been drawn.
         let next = last.map_or_else(Instant::now, |t| t + gap);
         let animating = !frozen && state.awake && !state.frame_pending && !state.frames.is_empty();
-        let timeout = animating.then(|| {
+        let wait = match animating {
             // Waiting for a buffer is ended by its release event instead.
-            let wait = match state.frames.iter().any(|f| !f.busy) {
+            true => Some(match state.frames.iter().any(|f| !f.busy) {
                 true => next.saturating_duration_since(Instant::now()),
                 false => Duration::from_secs(1),
-            };
-            Timespec {
-                tv_sec: wait.as_secs() as _,
-                tv_nsec: wait.subsec_nanos() as _,
-            }
+            }),
+            // Nothing else wakes a resting screensaver to look at the power.
+            false => options
+                .saver
+                .as_ref()
+                .filter(|saver| saver.rest_on_battery)
+                .map(|saver| saver.check.saturating_sub(checked.elapsed())),
+        };
+        let timeout = wait.map(|wait| Timespec {
+            tv_sec: wait.as_secs() as _,
+            tv_nsec: wait.subsec_nanos() as _,
         });
 
         let Some(guard) = queue.prepare_read() else {
@@ -471,13 +566,17 @@ pub fn run(options: Options) -> Result<()> {
         }
         let (wayland_ready, orders_ready) = {
             let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, flags), PollFd::new(&stdin, PollFlags::IN)];
+            let mut fds = vec![PollFd::new(&fd, flags)];
+            if options.saver.is_none() {
+                fds.push(PollFd::new(&stdin, PollFlags::IN));
+            }
             match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
             let any = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
-            (fds[0].revents().intersects(any), fds[1].revents().intersects(any))
+            let ready = |fd: Option<&PollFd>| fd.is_some_and(|fd| fd.revents().intersects(any));
+            (ready(fds.first()), ready(fds.get(1)))
         };
         if wayland_ready {
             match guard.read() {
@@ -744,6 +843,69 @@ mod tests {
     use super::*;
 
     const BUDGET: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn the_screensaver_aim_drifts_and_keeps_inside_the_picture() {
+        let at = |tenths: u64| drift(Duration::from_millis(100 * tenths));
+        let apart = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        // Over half an hour, which is twice round the whole curve.
+        for tenths in 0..18_000 {
+            let (x, y) = at(tenths);
+            assert!((0.1..=0.9).contains(&x) && (0.1..=0.9).contains(&y), "({x}, {y})");
+            // A drift, not a dart: under an eighth of the picture a second.
+            assert!(apart(at(tenths), at(tenths + 1)) < 0.0125, "at {tenths}");
+            // It slows where it turns, but never stands still: in any second
+            // it crosses more than a cell of a 1280-wide monitor, where a
+            // scene takes four seconds to catch up with a still aim and stop.
+            let covered: f32 = (0..10).map(|i| apart(at(tenths + i), at(tenths + i + 1))).sum();
+            assert!(covered > 7.0 / 1280.0, "{covered} at {tenths}");
+        }
+    }
+
+    #[test]
+    fn a_screensaver_takes_its_settings_from_the_configuration() {
+        let config = Config::parse(
+            "scene = 'ink'\ndetail = 'light'\nidle_fps = 10\n\
+             render_scale = 0.5\nbattery_render_scale = 0.25\n\
+             [scenes.ink]\npalette = 'gruvbox'",
+        )
+        .unwrap();
+        let power = tempfile::tempdir().unwrap();
+        let root = || power.path().to_owned();
+        let supply = |name: &str, file: &str, text: &str| {
+            std::fs::create_dir_all(power.path().join(name)).unwrap();
+            std::fs::write(power.path().join(name).join(file), text).unwrap();
+        };
+
+        let o = Options::screensaver(&config, None, root(), POWER_CHECK);
+        assert_eq!((o.scene.as_str(), o.output.as_deref()), ("ink", None));
+        assert_eq!((o.detail, o.scale, o.idle), (Detail::Light, 0.5, idle_gap(10)));
+        assert!(o.palette.is_some() && o.palette == config.palette("gruvbox").unwrap());
+        assert!(!o.pointer && !o.frozen);
+        let saver = o.saver.unwrap();
+        assert!(saver.rest_on_battery && !saver.rests(), "mains: it moves");
+
+        // Another scene is drawn in what the configuration gives that scene.
+        let o = Options::screensaver(&config, Some("castle".into()), root(), POWER_CHECK);
+        assert_eq!((o.scene.as_str(), o.palette), ("castle", None));
+
+        supply("AC", "type", "Mains");
+        supply("AC", "online", "0");
+        supply("BAT0", "type", "Battery");
+        supply("BAT0", "status", "Discharging");
+        let o = Options::screensaver(&config, None, root(), POWER_CHECK);
+        assert_eq!(o.scale, 0.25);
+        assert!(o.saver.unwrap().rests(), "battery: it holds still");
+
+        // Told to carry on there, it does; `hide` has nothing to show instead.
+        for (on_battery, rests) in [("run", false), ("hide", true), ("freeze", true)] {
+            let config = Config::parse(&format!("on_battery = '{on_battery}'")).unwrap();
+            let saver = Options::screensaver(&config, None, root(), POWER_CHECK)
+                .saver
+                .unwrap();
+            assert_eq!(saver.rests(), rests, "{on_battery}");
+        }
+    }
 
     #[test]
     fn orders() {

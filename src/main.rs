@@ -76,6 +76,17 @@ enum Cmd {
     SwayConfig,
     /// Check the configuration file
     Check,
+    /// Draw a scene by itself, as the background of a screen locker
+    ///
+    /// For a locker that runs a wallpaper program, such as swaylock-plugin:
+    /// `swaylock-plugin --command-each 'glyphbg screensaver'`. Draws on the
+    /// monitor it is given, with the configured palette and detail, and needs
+    /// neither the wallpaper running nor Sway. Nothing moves a mouse over a
+    /// locked screen, so the scene watches a point that drifts by itself.
+    Screensaver {
+        /// Instead of the configured scene
+        scene: Option<String>,
+    },
     /// Save a picture of a scene as a PNG; needs no Sway
     Snapshot {
         scene: String,
@@ -215,6 +226,18 @@ fn main() -> Result<()> {
                 &file,
             );
         }
+        Some(Cmd::Screensaver { scene }) => {
+            let config = config::Config::load(cli.config.as_deref())?;
+            if let Some(scene) = &scene {
+                config::check_scene(scene)?;
+            }
+            return render::run(render::Options::screensaver(
+                &config,
+                scene,
+                power::root(),
+                power::poll_gap(render::POWER_CHECK),
+            ));
+        }
         Some(Cmd::Render {
             output,
             scene,
@@ -227,7 +250,7 @@ fn main() -> Result<()> {
             scale,
         }) => {
             return render::run(render::Options {
-                output,
+                output: Some(output),
                 scene,
                 detail,
                 layer,
@@ -236,6 +259,7 @@ fn main() -> Result<()> {
                 idle: render::idle_gap(idle_fps),
                 palette,
                 scale,
+                saver: None,
             });
         }
         Some(Cmd::Span {

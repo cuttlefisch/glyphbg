@@ -55,19 +55,29 @@ pub struct Monitor {
     fallback: Duration,
 }
 
+/// Where the power supplies are read from. The environment variable exists
+/// for the integration tests.
+pub fn root() -> PathBuf {
+    std::env::var_os("GLYPHBG_POWER_DIR")
+        .map_or_else(|| PathBuf::from("/sys/class/power_supply"), PathBuf::from)
+}
+
+/// The time between looks at the power supplies where nothing says when they
+/// change, or `default`. The environment variable exists for the integration
+/// tests.
+pub fn poll_gap(default: Duration) -> Duration {
+    std::env::var("GLYPHBG_POWER_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(default, Duration::from_millis)
+}
+
 impl Monitor {
-    /// The two environment variables exist for the integration tests.
     pub fn from_env() -> Self {
-        let root = std::env::var_os("GLYPHBG_POWER_DIR")
-            .map_or_else(|| PathBuf::from("/sys/class/power_supply"), PathBuf::from);
-        let fallback = std::env::var("GLYPHBG_POWER_POLL_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(FALLBACK, Duration::from_millis);
         Self {
-            root,
+            root: root(),
             events: uevents().ok(),
-            fallback,
+            fallback: poll_gap(FALLBACK),
         }
     }
 

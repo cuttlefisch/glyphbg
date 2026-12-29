@@ -18,6 +18,7 @@ All 63 scenes are theirs, included unmodified. See [Credits](#credits).
 - On battery: freeze the picture, or hide it to show your normal wallpaper
 - Holds still under fullscreen windows
 - Draws any scene in your theme's colours: gruvbox comes with it, or bring your own
+- A moving picture for your lock screen, behind swaylock-plugin
 - A volume mixer to match, for outputs, apps and microphones
 - Leaves bars, windows and `swaybg` alone, and survives `swaymsg reload`
 
@@ -131,6 +132,30 @@ colours.
 Or use the mouse: click or drag a bar, scroll over it, or click the number to
 mute. It stops at 100% unless you pass `--max 150`. Piped, it prints the levels
 once and exits.
+
+## Lock screen
+
+glyphbg is not a screen locker, but it can be the picture behind one.
+[swaylock-plugin](https://github.com/mstoeckl/swaylock-plugin) is a swaylock
+that runs a wallpaper program as its background:
+
+```sh
+swaylock-plugin --command-each 'glyphbg screensaver'
+```
+
+`glyphbg screensaver` draws the configured scene on the monitor it is given, in
+the configured palette, detail and `render_scale`; `glyphbg screensaver castle`
+draws another. It needs neither the wallpaper running nor Sway.
+
+- Nothing moves a mouse over a locked screen, so the scene watches a point that
+  drifts slowly by itself. Scenes that would stop once they had caught up keep
+  moving, at `idle_fps` after the first five seconds.
+- On battery it holds still, unless `on_battery = "run"`. It looks at the power
+  source every five seconds.
+- Each monitor gets its own scene: `--command-each` runs one program a monitor,
+  and there is no span mode behind a locker.
+- The locker does the locking. If the picture cannot be drawn, swaylock-plugin
+  shows its plain colour and the screen stays locked.
 
 ## Processor use
 
