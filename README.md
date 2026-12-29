@@ -17,6 +17,8 @@ All 63 scenes are theirs, included unmodified. See [Credits](#credits).
 - Follows the focused window, and the mouse while it is over the wallpaper
 - On battery: freeze the picture, or hide it to show your normal wallpaper
 - Holds still under fullscreen windows
+- Draws any scene in your theme's colours: gruvbox comes with it, or bring your own
+- A moving picture for your lock screen, behind swaylock-plugin
 - A volume mixer to match, for outputs, apps and microphones
 - Leaves bars, windows and `swaybg` alone, and survives `swaymsg reload`
 
@@ -74,6 +76,43 @@ Scenes set this way last until glyphbg stops. To keep one, copy
 [`contrib/config.toml`](contrib/config.toml) to `~/.config/glyphbg/config.toml`
 and edit it.
 
+## Palettes
+
+A scene has its own colours. A palette draws it in a theme's instead:
+
+    palette = "gruvbox"             # every scene
+
+    [scenes.ink]                    # or only this one
+    palette = "gruvbox"
+
+The background is the palette's background, exactly, wherever no glyph is
+drawn, so the wallpaper sits flush with bars and terminals in the same theme.
+Each colour of the scene becomes the theme's colour of that name (red for red,
+blue for blue, a mix for anything between), greys become its foreground, and
+what the scene draws dimly stays close to the background.
+
+`gruvbox` and `gruvbox-light` come with glyphbg. Any other theme is nine
+colours in the configuration file:
+
+    [palettes.mine]
+    bg = "#1d2021"
+    fg = "#ebdbb2"
+    red = "#fb4934"
+    orange = "#fe8019"              # optional: halfway from red to yellow
+    yellow = "#fabd2f"
+    green = "#b8bb26"
+    aqua = "#8ec07c"
+    blue = "#83a598"
+    purple = "#d3869b"
+
+`palette = "none"` under a scene gives it back its own colours. To see one
+before choosing it:
+
+    glyphbg snapshot ink ink.png --palette gruvbox
+
+The `eye` scene is not drawn in character cells and always keeps its own
+colours.
+
 ## Mixer
 
 ![The mixer in a floating window over the shark](docs/mixer.png)
@@ -94,13 +133,44 @@ Or use the mouse: click or drag a bar, scroll over it, or click the number to
 mute. It stops at 100% unless you pass `--max 150`. Piped, it prints the levels
 once and exits.
 
+## Lock screen
+
+glyphbg is not a screen locker, but it can be the picture behind one.
+[swaylock-plugin](https://github.com/mstoeckl/swaylock-plugin) is a swaylock
+that runs a wallpaper program as its background:
+
+```sh
+swaylock-plugin --command-each 'glyphbg screensaver'
+```
+
+`glyphbg screensaver` draws the configured scene on the monitor it is given, in
+the configured palette, detail and `render_scale`; `glyphbg screensaver castle`
+draws another. It needs neither the wallpaper running nor Sway.
+
+- Nothing moves a mouse over a locked screen, so the scene watches a point that
+  drifts slowly by itself. Scenes that would stop once they had caught up keep
+  moving, at `idle_fps` after the first five seconds.
+- On battery it holds still, unless `on_battery = "run"`. It looks at the power
+  source every five seconds.
+- Each monitor gets its own scene: `--command-each` runs one program a monitor,
+  and there is no span mode behind a locker.
+- The locker does the locking. If the picture cannot be drawn, swaylock-plugin
+  shows its plain colour and the screen stays locked.
+
 ## Processor use
 
 Drawing uses the CPU. Most scenes stop completely once they have caught up with
 what they are watching. These 17 never rest while plugged in: `castle` `shrine`
 `titan` `wave` `phoenix` `hourglass` `hollow` `thunder` `clash` `angler` `shark`
 `python` `scorpion` `crocodile` `eagle` `manta` `tiger`. Expect them to take
-roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that.
+roughly 10 to 40% of one core per 1080p monitor. `detail = "light"` cuts that,
+and `detail = "auto"`, the default, does so by itself when a frame takes most of
+its time to draw. Both hold in span mode, for the desktop as a whole.
+
+A scaled monitor is drawn in its own pixels, not Sway's logical ones, so the
+glyphs stay sharp and it costs what an unscaled monitor of as many pixels does.
+`render_scale` (1.0 by default, down to 0.1) draws coarser and cheaper, and
+`battery_render_scale` does so on battery only, for `on_battery = "run"`.
 
 Once the focus and the mouse have been still for five seconds, every scene drops
 to 12 frames a second, which costs those 17 about half as much. Set `idle_fps`
@@ -113,7 +183,6 @@ under a fullscreen window, or on a monitor that is switched off.
 
 - Sway gives programs no way to read the mouse position over other windows, so
   there the creatures watch the focused window instead.
-- Scenes are drawn at logical resolution, so they look soft on scaled monitors.
 - Sway only. The layer choice was tested on Sway 1.9 and 1.11.
 
 ## Credits
@@ -126,6 +195,9 @@ The exact version is recorded in [`vendor/asciiwm`](vendor/asciiwm/README.md),
 beside upstream's notice.
 
 The mixer was inspired by AsciiWm's, but written for this project.
+
+The `gruvbox` palettes are the colours of
+[gruvbox](https://github.com/morhetz/gruvbox) by Pavel Pertsev.
 
 glyphbg is a separate project and is not affiliated with AsciiWm. Please report
 glyphbg problems here, not there.

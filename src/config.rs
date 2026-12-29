@@ -5,9 +5,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::palette::{self, Palette};
 use crate::scene;
 
 pub const RANDOM: &str = "random";
+/// The palette name that means a scene's own colours.
+pub const NO_PALETTE: &str = "none";
+/// The one scene that is not drawn in cells, and so takes no palette.
+const UNPALETTED: &str = "eye";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,7 +58,7 @@ pub struct Config {
     /// Draw one scene across the union of every monitor, so a creature can swim
     /// the whole desktop. Off by default: each monitor gets its own scene.
     pub span: bool,
-    /// Span render resolution as a fraction of native device pixels: 1.0 is
+    /// Render resolution as a fraction of the monitor's own pixels: 1.0 is
     /// crisp, lower is coarser and cheaper (larger apparent glyphs).
     pub render_scale: f32,
     /// An optional `render_scale` override used while on battery.
@@ -61,8 +66,22 @@ pub struct Config {
     /// Frames a second once nothing has moved the aim for a while; 0 never
     /// slows down.
     pub idle_fps: u32,
+    /// The palette every scene is drawn in, unless `[scenes.NAME]` says
+    /// otherwise. Unset, scenes keep their own colours.
+    pub palette: Option<String>,
     /// Keyed by connector ("DP-1") or by "make model serial".
     pub output: BTreeMap<String, OutputConfig>,
+    /// Settings for one scene, keyed by its name.
+    pub scenes: BTreeMap<String, SceneConfig>,
+    /// Palettes of your own, keyed by the name they are chosen by.
+    pub palettes: BTreeMap<String, Palette>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneConfig {
+    /// A palette's name, or "none" for the scene's own colours.
+    pub palette: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -85,7 +104,10 @@ impl Default for Config {
             render_scale: 1.0,
             battery_render_scale: None,
             idle_fps: 12,
+            palette: None,
             output: BTreeMap::new(),
+            scenes: BTreeMap::new(),
+            palettes: BTreeMap::new(),
         }
     }
 }
@@ -115,7 +137,62 @@ impl Config {
         if config.battery_render_scale.is_some_and(|s| !valid(s)) {
             bail!("battery_render_scale must be between 0.1 and 1.0");
         }
+        if config.palettes.contains_key(NO_PALETTE) {
+            bail!("a palette cannot be called {NO_PALETTE:?}: that name means a scene's own colours");
+        }
+        if let Some(name) = &config.palette {
+            config.palette(name)?;
+        }
+        for (name, scene) in &config.scenes {
+            if !scene::names().contains(&name.as_str()) {
+                bail!("[scenes.{name}]: no scene called {name:?}; `glyphbg list` shows them all");
+            }
+            let palette = config
+                .palette(&scene.palette)
+                .with_context(|| format!("[scenes.{name}]"))?;
+            if name == UNPALETTED && palette.is_some() {
+                bail!("[scenes.{name}]: the {name} scene keeps its own colours");
+            }
+        }
         Ok(config)
+    }
+
+    /// The palette of this name: one of yours first, then one that comes with
+    /// glyphbg. "none" is no palette.
+    pub fn palette(&self, name: &str) -> Result<Option<Palette>> {
+        if name == NO_PALETTE {
+            return Ok(None);
+        }
+        match self
+            .palettes
+            .get(name)
+            .cloned()
+            .or_else(|| Palette::builtin(name))
+        {
+            Some(palette) => Ok(Some(palette)),
+            None => {
+                let mut known: Vec<&str> = palette::BUILTIN.to_vec();
+                known.extend(self.palettes.keys().map(String::as_str));
+                bail!(
+                    "no palette called {name:?}; there are {} and {NO_PALETTE}",
+                    known.join(", ")
+                )
+            }
+        }
+    }
+
+    /// The palette a scene is drawn in: its own setting, or else the general one.
+    pub fn palette_for(&self, scene: &str) -> Option<Palette> {
+        if scene == UNPALETTED {
+            return None;
+        }
+        let name = self
+            .scenes
+            .get(scene)
+            .map(|s| &s.palette)
+            .or(self.palette.as_ref())?;
+        // Every name was looked up when the configuration was read.
+        self.palette(name).ok().flatten()
     }
 
     /// The span render scale to use given the power state.
@@ -204,6 +281,49 @@ mod tests {
         assert!(Config::parse("render_scale = 0").is_err());
         assert!(Config::parse("render_scale = 1.5").is_err());
         assert!(Config::parse("battery_render_scale = 2").is_err());
+    }
+
+    #[test]
+    fn a_palette_is_chosen_for_all_scenes_or_for_one() {
+        let gruvbox = Palette::builtin("gruvbox");
+        assert_eq!(Config::default().palette_for("ink"), None);
+
+        let all = Config::parse("palette = 'gruvbox'").unwrap();
+        assert_eq!(all.palette_for("ink"), gruvbox);
+        assert_eq!(all.palette_for("shark"), gruvbox);
+        assert_eq!(all.palette_for("eye"), None, "the eye is not drawn in cells");
+
+        let one = Config::parse("[scenes.ink]\npalette = 'gruvbox'").unwrap();
+        assert_eq!(one.palette_for("ink"), gruvbox);
+        assert_eq!(one.palette_for("shark"), None);
+
+        let but_one = Config::parse("palette = 'gruvbox-light'\n[scenes.ink]\npalette = 'none'").unwrap();
+        assert_eq!(but_one.palette_for("ink"), None);
+        assert_eq!(but_one.palette_for("shark"), Palette::builtin("gruvbox-light"));
+    }
+
+    #[test]
+    fn your_own_palette_comes_first() {
+        const MINE: &str = "bg = '#000000'\nfg = '#ffffff'\nred = '#ff0000'\nyellow = '#ffff00'\n\
+                            green = '#00ff00'\naqua = '#00ffff'\nblue = '#0000ff'\npurple = '#ff00ff'";
+        let c = Config::parse(&format!("palette = 'mine'\n[palettes.mine]\n{MINE}")).unwrap();
+        assert_eq!(c.palette_for("ink").unwrap().ground(), 0);
+        // One of yours may take the name of one that comes with glyphbg.
+        let c = Config::parse(&format!("palette = 'gruvbox'\n[palettes.gruvbox]\n{MINE}")).unwrap();
+        assert_eq!(c.palette_for("ink").unwrap().ground(), 0);
+    }
+
+    #[test]
+    fn palette_mistakes_are_reported() {
+        let error = |text: &str| format!("{:#}", Config::parse(text).unwrap_err());
+        assert!(error("palette = 'nope'").contains("gruvbox, gruvbox-light and none"));
+        assert!(error("[scenes.ink]\npalette = 'nope'").contains("[scenes.ink]"));
+        assert!(error("[scenes.nope]\npalette = 'gruvbox'").contains("no scene called"));
+        assert!(error("[scenes.eye]\npalette = 'gruvbox'").contains("keeps its own colours"));
+        assert!(Config::parse("[scenes.eye]\npalette = 'none'").is_ok());
+        assert!(error("[palettes.none]\nbg = '#000000'").contains("none"));
+        assert!(error("[palettes.mine]\nbg = 'black'").contains("not a colour"));
+        assert!(error("[scenes.ink]\ncolour = 'red'").contains("unknown field"));
     }
 
     #[test]

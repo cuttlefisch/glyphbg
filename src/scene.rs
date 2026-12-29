@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
+use crate::palette::Palette;
+
 #[repr(C)]
 struct RawSlot {
     _opaque: [u8; 0],
@@ -26,6 +28,7 @@ unsafe extern "C" {
     fn gb_slot_new(pixels: *mut u32, w: c_int, h: c_int) -> *mut RawSlot;
     fn gb_slot_free(slot: *mut RawSlot);
     fn gb_render(slot: *mut RawSlot, bounds: *mut c_int);
+    fn gb_palette(table: *const u32, ground: u32);
     fn gb_write_png(pixels: *mut u32, w: c_int, h: c_int, path: *const c_char) -> c_int;
 }
 
@@ -81,7 +84,16 @@ impl Drop for Slot {
 }
 
 pub struct Scene {
+    /// The palette's table, which the C side reads while it is set.
+    table: Option<Box<[u32]>>,
     _not_send: PhantomData<*mut ()>,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        // SAFETY: a null table is "no palette"; ours is not read after this.
+        unsafe { gb_palette(std::ptr::null(), 0) };
+    }
 }
 
 impl Scene {
@@ -98,8 +110,24 @@ impl Scene {
         // only call that touches the C state.
         unsafe { gb_open(index as c_int) };
         Ok(Self {
+            table: None,
             _not_send: PhantomData,
         })
+    }
+
+    /// Draw in a palette's colours, or in the scene's own again. Set it before
+    /// the first frame: a cell already drawn keeps its colours until it changes.
+    /// The eye scene always keeps its own.
+    pub fn set_palette(&mut self, palette: Option<&Palette>) {
+        let table = palette.map(Palette::table);
+        let (pointer, ground) = match (&table, palette) {
+            (Some(t), Some(p)) => (t.as_ptr(), p.ground()),
+            _ => (std::ptr::null(), 0),
+        };
+        // SAFETY: the table has the 64*64*64 entries the C side indexes, and
+        // lives in `self` until it is replaced here or `self` is dropped.
+        unsafe { gb_palette(pointer, ground) };
+        self.table = table;
     }
 
     /// Point the scene at (x, y), as fractions of the output. Returns whether
@@ -139,12 +167,20 @@ pub fn write_png(pixels: &mut [u32], w: i32, h: i32, path: &Path) -> Result<()> 
 }
 
 /// Render a scene off screen after `ticks` frames and save it as a PNG.
-pub fn snapshot(name: &str, w: i32, h: i32, ticks: u32, at: (f32, f32), path: &Path) -> Result<()> {
+pub fn snapshot(
+    name: &str,
+    palette: Option<&Palette>,
+    (w, h): (i32, i32),
+    ticks: u32,
+    at: (f32, f32),
+    path: &Path,
+) -> Result<()> {
     if !(16..=16384).contains(&w) || !(16..=16384).contains(&h) {
         bail!("size must be between 16 and 16384");
     }
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut scene = Scene::open(name)?;
+    scene.set_palette(palette);
     let mut pixels = vec![0u32; w as usize * h as usize];
     // SAFETY: `pixels` is the right size, is not resized, and outlives the slot.
     let mut slot = unsafe { Slot::new(pixels.as_mut_ptr(), w, h)? };
@@ -174,6 +210,40 @@ mod tests {
         let before = all.len();
         all.dedup();
         assert_eq!(before, all.len());
+    }
+
+    /// The one test that opens a scene: a process can open only one.
+    #[test]
+    fn a_palette_recolours_every_cell_that_is_drawn() {
+        // Grey ground, everything else white: any pixel that is not a grey at
+        // least as light as the ground is one the palette did not paint.
+        let white = "ffffff,".repeat(8);
+        let palette = Palette::from_arg(&format!("808080,{}", white.trim_end_matches(','))).unwrap();
+        let (w, h) = (350, 240);
+        let mut pixels = vec![0u32; w * h];
+        let mut scene = Scene::open("ink").unwrap();
+        scene.set_palette(Some(&palette));
+        // SAFETY: `pixels` is w*h, is not resized, and outlives the slot.
+        let mut slot = unsafe { Slot::new(pixels.as_mut_ptr(), w as i32, h as i32).unwrap() };
+        scene.render(&mut slot);
+        // Stir it, so that cells change after the first frame too.
+        for step in 0..40 {
+            scene.aim(0.1 + 0.02 * step as f32, 0.5);
+            scene.render(&mut slot);
+        }
+        drop(slot);
+        let mut ground = 0;
+        for (i, p) in pixels.iter().enumerate() {
+            let [b, g, r, a] = p.to_le_bytes();
+            assert!(
+                a == 0xff && r == g && g == b && r >= 0x80,
+                "pixel {i} is {p:#010x}"
+            );
+            ground += usize::from(r == 0x80);
+        }
+        // The ground shows exactly wherever no glyph is drawn: most of a cell.
+        assert!(ground > pixels.len() / 2, "{ground} of {} pixels", pixels.len());
+        assert!(ground < pixels.len(), "nothing was drawn");
     }
 
     #[test]

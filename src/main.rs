@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod daemon;
 mod mixer;
+mod palette;
 mod power;
 mod render;
 mod scene;
@@ -75,6 +76,17 @@ enum Cmd {
     SwayConfig,
     /// Check the configuration file
     Check,
+    /// Draw a scene by itself, as the background of a screen locker
+    ///
+    /// For a locker that runs a wallpaper program, such as swaylock-plugin:
+    /// `swaylock-plugin --command-each 'glyphbg screensaver'`. Draws on the
+    /// monitor it is given, with the configured palette and detail, and needs
+    /// neither the wallpaper running nor Sway. Nothing moves a mouse over a
+    /// locked screen, so the scene watches a point that drifts by itself.
+    Screensaver {
+        /// Instead of the configured scene
+        scene: Option<String>,
+    },
     /// Save a picture of a scene as a PNG; needs no Sway
     Snapshot {
         scene: String,
@@ -86,6 +98,10 @@ enum Cmd {
         /// Frames to run first
         #[arg(long, default_value_t = 60)]
         ticks: u32,
+        /// Draw it in this palette: one that comes with glyphbg, or one of
+        /// yours from the configuration file
+        #[arg(long)]
+        palette: Option<String>,
     },
     /// Draw one monitor (started by the daemon)
     #[command(hide = true)]
@@ -104,6 +120,11 @@ enum Cmd {
         pointer: bool,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
+        /// Nine colours, as `Palette::to_arg` writes them
+        #[arg(long, value_parser = palette::Palette::from_arg)]
+        palette: Option<palette::Palette>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
     },
     /// Draw one scene across every monitor (started by the daemon)
     #[command(hide = true)]
@@ -118,8 +139,12 @@ enum Cmd {
         pointer: bool,
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        #[arg(long, value_enum, default_value = "auto")]
+        detail: config::Detail,
         #[arg(long, default_value_t = 0)]
         idle_fps: u32,
+        #[arg(long, value_parser = palette::Palette::from_arg)]
+        palette: Option<palette::Palette>,
     },
     /// Save the union canvas and each output's crop as PNGs; needs no Wayland
     #[command(hide = true)]
@@ -186,8 +211,32 @@ fn main() -> Result<()> {
             width,
             height,
             ticks,
+            palette,
         }) => {
-            return scene::snapshot(&scene, width, height, ticks, (0.3, 0.6), &file);
+            let palette = match palette {
+                Some(name) => config::Config::load(cli.config.as_deref())?.palette(&name)?,
+                None => None,
+            };
+            return scene::snapshot(
+                &scene,
+                palette.as_ref(),
+                (width, height),
+                ticks,
+                (0.3, 0.6),
+                &file,
+            );
+        }
+        Some(Cmd::Screensaver { scene }) => {
+            let config = config::Config::load(cli.config.as_deref())?;
+            if let Some(scene) = &scene {
+                config::check_scene(scene)?;
+            }
+            return render::run(render::Options::screensaver(
+                &config,
+                scene,
+                power::root(),
+                power::poll_gap(render::POWER_CHECK),
+            ));
         }
         Some(Cmd::Render {
             output,
@@ -197,15 +246,20 @@ fn main() -> Result<()> {
             frozen,
             pointer,
             idle_fps,
+            palette,
+            scale,
         }) => {
             return render::run(render::Options {
-                output,
+                output: Some(output),
                 scene,
                 detail,
                 layer,
                 frozen,
                 pointer,
                 idle: render::idle_gap(idle_fps),
+                palette,
+                scale,
+                saver: None,
             });
         }
         Some(Cmd::Span {
@@ -214,7 +268,9 @@ fn main() -> Result<()> {
             frozen,
             pointer,
             scale,
+            detail,
             idle_fps,
+            palette,
         }) => {
             return span::run(
                 span::Options {
@@ -223,7 +279,9 @@ fn main() -> Result<()> {
                     frozen,
                     pointer,
                     scale,
+                    detail,
                     idle: render::idle_gap(idle_fps),
+                    palette,
                 },
                 &sway_socket()?,
             );

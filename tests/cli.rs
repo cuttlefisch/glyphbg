@@ -45,6 +45,38 @@ fn errors_are_reported() {
 }
 
 #[test]
+fn snapshot_takes_a_palette() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.toml");
+    std::fs::write(
+        &config,
+        "[palettes.mine]\nbg = '#101010'\nfg = '#f0f0f0'\nred = '#ff0000'\nyellow = '#ffff00'\n\
+         green = '#00ff00'\naqua = '#00ffff'\nblue = '#0000ff'\npurple = '#ff00ff'",
+    )
+    .unwrap();
+    let (config, file) = (config.to_str().unwrap(), dir.path().join("ink.png"));
+    let shot = |palette: &str| {
+        let size = ["--width", "320", "--height", "240", "--ticks", "2"];
+        let mut args = vec!["-c", config, "snapshot", "ink", file.to_str().unwrap()];
+        args.extend(size);
+        args.extend(["--palette", palette]);
+        glyphbg(&args)
+    };
+    for name in ["gruvbox", "gruvbox-light", "mine", "none"] {
+        let out = shot(name);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = shot("nope");
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("gruvbox") && said.contains("mine"), "{said}");
+}
+
+#[test]
 fn check_reads_the_given_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("c.toml");
