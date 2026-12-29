@@ -172,12 +172,24 @@ impl Governor {
         }
     }
 
-    /// Record one frame's CPU time. Returns whether the level changed.
+    /// Begin coarse and refine upward instead of starting fine. A surface that
+    /// appears all at once — a screensaver behind a screen locker — would
+    /// otherwise draw its first frames at full detail and then visibly drop a
+    /// level once the governor found them too slow; a coarse→fine refinement
+    /// reads far better than that fine→coarse stutter on a sudden fullscreen.
+    /// No effect when the detail is fixed.
+    pub fn ease_in(&mut self) {
+        if self.fixed.is_none() {
+            self.level = LIGHT;
+        }
+    }
+
     /// How coarse to draw now: one pixel for this many of the monitor's.
     pub fn coarse(&self) -> f32 {
         SCALES[self.level]
     }
 
+    /// Record one frame's CPU time. Returns whether the level changed.
     pub fn weigh(&mut self, spent: Duration, budget: Duration) -> bool {
         if self.fixed.is_some() {
             return false;
@@ -358,6 +370,11 @@ pub fn run(options: Options) -> Result<()> {
     let mut scene = Scene::open(&options.scene)?;
     scene.set_palette(options.palette.as_ref());
     let mut governor = Governor::new(options.detail);
+    // A screensaver appears all at once behind a locker, so it eases in from a
+    // coarse picture rather than drawing fine and then dropping a level.
+    if options.saver.is_some() {
+        governor.ease_in();
+    }
 
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;
     let mut queue = connection.new_event_queue::<State>();
@@ -975,5 +992,25 @@ mod tests {
         let mut g = Governor::new(Detail::Full);
         assert!((0..100).all(|_| !g.weigh(BUDGET * 2, BUDGET)));
         assert_eq!(Governor::new(Detail::Light).level, LIGHT);
+    }
+
+    #[test]
+    fn ease_in_starts_an_auto_governor_coarse_but_leaves_a_fixed_one() {
+        // Auto normally begins fine (level 0); eased in, it begins coarse so a
+        // screensaver never drops a level in view.
+        let mut g = Governor::new(Detail::Auto);
+        assert_eq!(g.level, 0);
+        g.ease_in();
+        assert_eq!(g.level, LIGHT);
+        // It can still coarsen further, and later refine back toward fine.
+        assert!((0..6).any(|_| g.weigh(BUDGET * 2, BUDGET)));
+        assert!(g.level > LIGHT);
+        // A fixed detail is left exactly where it was.
+        for fixed in [Detail::Full, Detail::Light] {
+            let before = Governor::new(fixed).level;
+            let mut g = Governor::new(fixed);
+            g.ease_in();
+            assert_eq!(g.level, before);
+        }
     }
 }
