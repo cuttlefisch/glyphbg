@@ -25,6 +25,15 @@ focus_follows_mouse no
 ";
 /// The colour swaybg paints.
 const SWAYBG: [u8; 3] = [0x20, 0x30, 0x40];
+/// The same monitors with no wallpaper from Sway, so that a surface on the
+/// background layer shows whichever Sway this is.
+const BARE_SWAY_CONFIG: &str = "
+output HEADLESS-1 resolution 1280x720 position 0 0
+output HEADLESS-2 resolution 800x600 position 1280 0
+focus_follows_mouse no
+";
+/// Both monitors, as a grim area.
+const DESKTOP: &str = "0,0 2080x720";
 
 struct Session {
     dir: tempfile::TempDir,
@@ -56,6 +65,30 @@ impl Session {
 
     /// Start the wallpaper from the given copy of the binary.
     fn start_as(config: &str, binary: &Path) -> Self {
+        let mut s = Self::boot(config, SWAY_CONFIG);
+        eventually("swaybg draws", || {
+            s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
+        });
+        let daemon = s
+            .command(binary)
+            .arg("-c")
+            .arg(s.path("glyphbg.toml"))
+            .spawn()
+            .unwrap();
+        s.children.push(daemon);
+        eventually("the wallpaper draws", || {
+            s.pixel(10, 10) != SWAYBG && s.pixel(1290, 10) != SWAYBG
+        });
+        s
+    }
+
+    /// A Sway with no wallpaper of its own and no glyphbg running.
+    fn bare(config: &str) -> Self {
+        Self::boot(config, BARE_SWAY_CONFIG)
+    }
+
+    /// Start Sway alone, with the glyphbg configuration written beside it.
+    fn boot(config: &str, sway_config: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         fs::create_dir_all(p.join("power/AC")).unwrap();
@@ -63,7 +96,7 @@ impl Session {
         fs::write(p.join("power/AC/type"), "Mains").unwrap();
         fs::write(p.join("power/BAT0/type"), "Battery").unwrap();
         fs::write(p.join("power/BAT0/status"), "Full").unwrap();
-        fs::write(p.join("sway.conf"), SWAY_CONFIG).unwrap();
+        fs::write(p.join("sway.conf"), sway_config).unwrap();
         fs::write(p.join("glyphbg.toml"), config).unwrap();
         let mut s = Self {
             dir,
@@ -94,20 +127,21 @@ impl Session {
         });
         // Which monitor has focus at first depends on the Sway version.
         s.sway("focus output HEADLESS-1");
-        eventually("swaybg draws", || {
-            s.pixel(10, 10) == SWAYBG && s.pixel(1290, 10) == SWAYBG
-        });
-        let daemon = s
-            .command(binary)
+        s
+    }
+
+    /// Run `glyphbg screensaver` as a screen locker would: with nothing to
+    /// read, and nobody to tell it anything.
+    fn screensaver(&mut self) {
+        let saver = self
+            .command(env!("CARGO_BIN_EXE_glyphbg"))
             .arg("-c")
-            .arg(s.path("glyphbg.toml"))
+            .arg(self.path("glyphbg.toml"))
+            .arg("screensaver")
+            .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        s.children.push(daemon);
-        eventually("the wallpaper draws", || {
-            s.pixel(10, 10) != SWAYBG && s.pixel(1290, 10) != SWAYBG
-        });
-        s
+        self.children.push(saver);
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -380,6 +414,41 @@ fn freezes_on_battery_and_resumes_on_mains() {
     s.plug(true);
     s.wait_status("power: mains");
     assert!(s.is_moving());
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn the_screensaver_keeps_a_resting_scene_moving() {
+    // Both stop once they have caught up with what they watch, and nothing
+    // here gives them an aim, a mouse or anything to read. `eye` also calls a
+    // small enough move no move at all; at its full 60 frames a second the
+    // drift is that slow nine seconds in, where it first turns back.
+    for scene in ["ink", "eye"] {
+        let mut s = Session::bare(&format!("scene = '{scene}'\nidle_fps = 0"));
+        s.screensaver();
+        eventually("the screensaver draws", || s.moves(DESKTOP));
+        // Well past the four seconds a scene takes to catch up with a still
+        // aim, and past that first turn.
+        for checks in 0..18 {
+            assert!(s.moves(DESKTOP), "{scene} came to rest after {checks} checks");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Sway"]
+fn the_screensaver_holds_still_on_battery() {
+    let mut s = Session::bare("scene = 'ink'");
+    let empty = s.shot(DESKTOP);
+    s.plug(false);
+    s.screensaver();
+    eventually("it draws a picture", || s.shot(DESKTOP) != empty);
+    eventually("it holds still on battery", || !s.moves(DESKTOP));
+    s.plug(true);
+    eventually("it moves on mains", || s.moves(DESKTOP));
+    s.plug(false);
+    eventually("it holds still on battery again", || !s.moves(DESKTOP));
+    assert_ne!(s.shot(DESKTOP), empty, "the picture should stay up");
 }
 
 #[test]
